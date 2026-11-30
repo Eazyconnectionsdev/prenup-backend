@@ -9,26 +9,23 @@ import { Express } from 'express';
 import { requestContextMiddleware } from './common/request-context';
 import { SecurityEventService } from './tracking/security-event.service';
 import { SecurityExceptionFilter } from './tracking/security-exception.filter';
-
-// Node's default is to print the error and exit, so one stray async failure
-// in a single request (a Chromium render, a mail send, a background write)
-// took the whole API down and every other request then failed. Log it loudly
-// and keep serving; the request that caused it still gets its own error.
-function installProcessGuards() {
-  process.on('unhandledRejection', (reason) => {
-    console.error(
-      '[unhandledRejection] a promise rejected with no handler:',
-      reason instanceof Error ? reason.stack : reason,
-    );
-  });
-
-  process.on('uncaughtException', (err, origin) => {
-    console.error(`[uncaughtException] (${origin}):`, err?.stack ?? err);
-  });
-}
+import {
+  CRASH_LOG_PATH,
+  installCrashLogging,
+  markCleanShutdown,
+  writeCrashLog,
+} from './common/crash-logger';
+import { closePdfRenderer } from './agreement/pdf-renderer';
 
 async function bootstrap() {
-  installProcessGuards();
+  // Fatal events go to a file as well as stdout, and a signal gets Chromium
+  // closed before we exit — a browser left behind keeps its memory until the
+  // kernel reaps it, which on a small server is how the *next* start fails.
+  installCrashLogging({
+    onShutdown: async () => {
+      await closePdfRenderer();
+    },
+  });
 
   try {
     // rawBody: Stripe webhooks are verified against the exact bytes sent.
@@ -97,8 +94,14 @@ async function bootstrap() {
 
     await app.listen(port, host);
     console.log(`Server running on ${await app.getUrl()}`);
+    console.log(`Crash log: ${CRASH_LOG_PATH}`);
   } catch (err) {
+    // A failed start is the one crash that never reached the log before: the
+    // process exited here and pm2 restarted it, over and over, with only
+    // stdout to show why.
+    writeCrashLog('bootstrap failure', (err as Error)?.stack ?? String(err));
     console.error('Failed to bootstrap application', err);
+    markCleanShutdown('exiting after bootstrap failure');
     process.exit(1);
   }
 }
