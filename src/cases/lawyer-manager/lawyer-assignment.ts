@@ -116,6 +116,7 @@ export function toAssignmentRow(c: any, side: LawyerSide) {
     applicantName: fullName(client) || (side === 'P2' ? c.invitedEmail || '' : ''),
     applicantEmail: (client && client.email) || (side === 'P2' ? c.invitedEmail || '' : ''),
     partnerName: fullName(other) || (side === 'P1' ? c.invitedEmail || '' : ''),
+    partnerEmail: (other && other.email) || (side === 'P1' ? c.invitedEmail || '' : ''),
     dateAssigned: assignedAt(c, side),
     stageEnteredAt: entered,
     daysInStage: days,

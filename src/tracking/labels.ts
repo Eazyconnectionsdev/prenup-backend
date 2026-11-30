@@ -51,15 +51,22 @@ export const SERVICE_GROUP_LABELS: Record<ServiceGroup, string> = {
 export const SERVICE_GROUP_TYPES: Record<ServiceGroup, (string | null)[]> = {
   PRENUPTIAL: ['prenup-marriage', 'prenup-civil'],
   POSTNUPTIAL: ['postnup-marriage', 'postnup-civil'],
-  COHABITATION: ['cohabitation'],
+  COHABITATION: ['cohabitation', 'cohabitation-living', 'cohabitation-planning'],
   UNDECIDED: ['help-choose', null],
+};
+
+// Service Type filter sub-types, narrower than a group: cohabitation split by
+// the couple's living arrangement.
+export const SERVICE_SUBTYPE_TYPES: Record<string, string[]> = {
+  COHABITATION_LIVING: ['cohabitation-living'],
+  COHABITATION_PLANNING: ['cohabitation-planning'],
 };
 
 export function serviceGroupOf(agreementType?: string | null): ServiceGroup {
   if (!agreementType) return 'UNDECIDED';
   if (agreementType.startsWith('prenup')) return 'PRENUPTIAL';
   if (agreementType.startsWith('postnup')) return 'POSTNUPTIAL';
-  if (agreementType === 'cohabitation') return 'COHABITATION';
+  if (agreementType.startsWith('cohabitation')) return 'COHABITATION';
   return 'UNDECIDED';
 }
 
@@ -69,5 +76,7 @@ export const AGREEMENT_TYPE_LABELS: Record<string, string> = {
   'postnup-marriage': 'Postnuptial Agreement (Marriage)',
   'postnup-civil': 'Postnuptial Agreement (Civil Partnership)',
   cohabitation: 'Cohabitation Agreement',
+  'cohabitation-living': 'Cohabitation Agreement (Already Living Together)',
+  'cohabitation-planning': 'Cohabitation Agreement (Planning to Live Together)',
   'help-choose': 'Help me choose',
 };

@@ -107,15 +107,33 @@ export async function isAssignedLawyer(
 }
 
 /**
- * Who may read a case: staff, its owner and partner, and the lawyers acting on
- * it. Works on a populated or an unpopulated case.
+ * Any lawyer may read an archived case, whether or not they acted on it (the
+ * lawyer portal's Archived Cases lists them all). Reading only: GET / HEAD.
+ */
+export function isLawyerReadingArchived(
+  c: { workflowStatus?: string } | null | undefined,
+  actor: { role?: string },
+  method = 'GET',
+): boolean {
+  return (
+    actor.role === 'lawyer' &&
+    c?.workflowStatus === 'ARCHIVED' &&
+    ['GET', 'HEAD'].includes(String(method).toUpperCase())
+  );
+}
+
+/**
+ * Who may read a case: staff, its owner and partner, the lawyers acting on
+ * it, and any lawyer once it is archived. Works on a populated or an
+ * unpopulated case.
  */
 export async function canViewCase(
   models: { user: Model<any>; lawyer: Model<any> },
-  c: CaseLawyerRefs & { owner?: any; invitedUser?: any },
+  c: CaseLawyerRefs & { owner?: any; invitedUser?: any; workflowStatus?: string },
   actor: { id?: any; _id?: any; role?: string },
 ): Promise<boolean> {
   if (isStaffRole(actor.role)) return true;
+  if (isLawyerReadingArchived(c, actor)) return true;
   const uid = idOf(actor.id ?? actor._id);
   if (!uid) return false;
   if (idOf(c.owner) === uid || idOf(c.invitedUser) === uid) return true;

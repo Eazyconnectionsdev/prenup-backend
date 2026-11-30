@@ -8,6 +8,7 @@ import {
   CASE_LAWYER_FIELDS,
   CaseLawyerRefs,
   isAssignedLawyer,
+  isLawyerReadingArchived,
   isStaffRole,
 } from '../case-access.util';
 
@@ -39,14 +40,17 @@ export class LawyerCaseGuard implements CanActivate {
     if (!isValidObjectId(caseId)) return true;
     const c = (await this.caseModel
       .findById(caseId)
-      .select(CASE_LAWYER_FIELDS)
+      .select(`${CASE_LAWYER_FIELDS} workflowStatus`)
       .lean()
-      .exec()) as CaseLawyerRefs | null;
+      .exec()) as (CaseLawyerRefs & { workflowStatus?: string }) | null;
     if (!c) return true;
 
     if (await isAssignedLawyer({ user: this.userModel, lawyer: this.lawyerModel }, c, actor)) {
       return true;
     }
+    // Any lawyer may read (never change) an archived case, so the Archived
+    // Cases list can open cases they did not act on.
+    if (isLawyerReadingArchived(c, actor, req.method)) return true;
     throw new ForbiddenException('Forbidden');
   }
 }
