@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -14,6 +15,7 @@ import { Case, CaseDocument, CaseWorkflowStatus, PaymentStatus } from '../cases/
 import { User } from '../users/schemas/user.schema';
 import {
   assertNoOtherPaidCase,
+  CHECKOUT_SESSION_TTL_MS,
   claimInitialPayment,
   establishCaseRoles,
   otherPersonOf,
@@ -21,6 +23,7 @@ import {
   setAsideDuplicateDrafts,
 } from '../cases/case-roles';
 import { getNextSeq } from '../utils/case-number.util';
+import { chosenAgreementType } from '../cases/service-pricing';
 
 // Front-end pages Stripe Checkout may return to.
 const CHECKOUT_RETURN_PATHS = ['/onboarding', '/dashboard2'];
@@ -91,6 +94,23 @@ export class PaymentsService {
     };
   }
 
+  /**
+   * Turns the owner's provisional pick into the case's service.
+   *
+   * Choosing a service does not write `agreementType` -- paying for one does,
+   * so every path that marks a case paid has to settle it, and the pick is
+   * cleared once it has been honoured. A case that somehow reaches payment
+   * with neither is left alone rather than guessed at.
+   */
+  private commitChosenService(c: CaseDocument) {
+    const chosen = chosenAgreementType(c);
+    if (chosen && !c.agreementType) c.agreementType = chosen;
+    if (c.onboarding?.pendingAgreementType) {
+      c.onboarding.pendingAgreementType = null;
+      c.markModified('onboarding');
+    }
+  }
+
   private isPaid(c: any) {
     return (
       c.paymentCompleted ||
@@ -125,7 +145,8 @@ export class PaymentsService {
 
   async getCasePayment(caseId: string, user: any) {
     const c = await this.loadCaseFor(caseId, user);
-    const q = this.quote(c.agreementType);
+    // Unpaid cases have no agreementType yet, so this prices the pick.
+    const q = this.quote(chosenAgreementType(c));
     return {
       ...q,
       paid: this.isPaid(c),
@@ -137,11 +158,14 @@ export class PaymentsService {
   async createCheckout(caseId: string, user: any, returnPath?: string) {
     const c = await this.loadCaseFor(caseId, user);
     if (this.isPaid(c)) throw new BadRequestException('This case has already been paid for');
-    if (!c.agreementType || c.agreementType === 'help-choose') {
+    // The service is only written onto the case by the payment this starts, so
+    // what there is to check (and to charge for) is the provisional pick.
+    const agreementType = chosenAgreementType(c);
+    if (!agreementType || agreementType === 'help-choose') {
       throw new BadRequestException('Please choose your agreement before paying');
     }
     const stripe = this.stripe();
-    const q = this.quote(c.agreementType);
+    const q = this.quote(agreementType);
     const payer: any = await this.userModel.findById(user.id ?? user._id).lean();
 
     // Only one initial payment per couple: hold the case and both people for
@@ -157,10 +181,66 @@ export class PaymentsService {
       throw err;
     }
     try {
+      await this.closeEarlierCheckouts(c, payerId, stripe);
       return await this.openCheckout(c, payer, q, stripe, returnPath);
     } catch (err) {
       await releasePaymentClaim(this.roleModels, String(c._id));
       throw err;
+    }
+  }
+
+  /**
+   * Before a new checkout opens, every earlier one for this couple is closed,
+   * so two can never be payable at once (one person's could otherwise still be
+   * open when the other starts theirs). An open one is expired; one already
+   * paid whose Stripe event has not arrived yet is recorded now, and the new
+   * attempt is refused.
+   */
+  private async closeEarlierCheckouts(c: any, payerId: string, stripe: any) {
+    const other = await otherPersonOf(this.roleModels, c, payerId);
+    const people = [payerId, other].filter(Boolean).map((p) => new Types.ObjectId(p as string));
+    const earlier = await this.txModel
+      .find({
+        type: TransactionType.PAYMENT,
+        status: TransactionStatus.INITIATED,
+        provider: 'stripe',
+        providerSessionId: { $ne: null },
+        $or: [{ caseId: c._id }, { createdBy: { $in: people } }],
+      })
+      .lean();
+
+    for (const tx of earlier as any[]) {
+      let session = await stripe.checkout.sessions.retrieve(tx.providerSessionId);
+      if (session.status === 'open') {
+        try {
+          session = await stripe.checkout.sessions.expire(session.id);
+        } catch {
+          // It was completed in the meantime; see how it ended.
+          session = await stripe.checkout.sessions.retrieve(tx.providerSessionId);
+        }
+      }
+      if (session.payment_status === 'paid') {
+        await this.finalizeSession(session);
+        throw new ConflictException(
+          'A payment for you or your partner has already gone through. Please refresh the page.',
+        );
+      }
+      if (session.status === 'complete') {
+        // Completed but not paid yet: a bank payment that is still clearing.
+        throw new ConflictException(
+          'A payment for you or your partner is still being processed. Please try again later.',
+        );
+      }
+      await this.txModel.updateOne(
+        { _id: tx._id, status: TransactionStatus.INITIATED },
+        {
+          $set: {
+            status: TransactionStatus.CANCELLED,
+            failureReason: 'Closed when a new checkout was opened',
+            occurredAt: new Date(),
+          },
+        },
+      );
     }
   }
 
@@ -242,6 +322,9 @@ export class PaymentsService {
           },
         ],
         customer_email: payer?.email || undefined,
+        // Closes before the payment claim lapses (case-roles.ts), so this
+        // page can never still be payable once the partner may start one.
+        expires_at: Math.floor((Date.now() + CHECKOUT_SESSION_TTL_MS) / 1000),
         client_reference_id: String(c._id),
         metadata,
         payment_intent_data: { metadata },
@@ -413,6 +496,7 @@ export class PaymentsService {
       this.logger.warn(`Case ${c.caseNumber ?? c._id} was already paid; second payment needs a refund (${reason})`);
     }
     await this.asSystem(reason, async () => {
+      this.commitChosenService(c);
       c.paymentCompleted = true;
       c.paymentStatus = PaymentStatus.COMPLETED;
       if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.NOT_PAID) {
@@ -473,7 +557,13 @@ export class PaymentsService {
         c.paymentStatus = PaymentStatus.FAILED;
         await c.save();
       });
-      await releasePaymentClaim(this.roleModels, String(c._id));
+      // A declined card leaves the checkout page open for another try, so
+      // the claim stays until that page closes (expireSession). Only a
+      // checkout that is over (a bank payment that failed later) frees it,
+      // and never a claim a newer checkout has taken since.
+      if (session) {
+        await releasePaymentClaim(this.roleModels, String(c._id), undefined, parent?.initiatedAt ?? null);
+      }
     }
   }
 
@@ -488,18 +578,23 @@ export class PaymentsService {
     const caseId = session.metadata?.caseId || session.client_reference_id;
     if (!caseId || !Types.ObjectId.isValid(caseId)) return;
     const c = await this.caseModel.findById(caseId);
-    if (!c || this.isPaid(c) || c.paymentStatus !== PaymentStatus.INITIATED) return;
+    if (!c || this.isPaid(c)) return;
     const stillOpen = await this.txModel.exists({
       caseId: c._id,
       type: TransactionType.PAYMENT,
       status: TransactionStatus.INITIATED,
     });
     if (stillOpen) return;
-    await this.asSystem('Checkout expired', async () => {
-      c.paymentStatus = PaymentStatus.PENDING;
-      await c.save();
-    });
-    await releasePaymentClaim(this.roleModels, String(c._id));
+    if (c.paymentStatus === PaymentStatus.INITIATED) {
+      await this.asSystem('Checkout expired', async () => {
+        c.paymentStatus = PaymentStatus.PENDING;
+        await c.save();
+      });
+    }
+    // Frees the claim this checkout held (also after a declined card), but
+    // never one a newer checkout has taken since this one opened.
+    const openedAt = tx?.initiatedAt ?? new Date((session.created ?? 0) * 1000 + 1000);
+    await releasePaymentClaim(this.roleModels, String(c._id), undefined, openedAt);
   }
 
   // Mirrors every refund Stripe holds for a payment, then updates the
@@ -656,7 +751,11 @@ export class PaymentsService {
       const other = await otherPersonOf(this.roleModels, c, String(c.owner));
       await assertNoOtherPaidCase(this.roleModels, String(c._id), [String(c.owner), other ?? '']);
       const owner: any = await this.userModel.findById(c.owner).lean();
-      const q = this.quote(c.agreementType);
+      // The case may not have an agreementType yet -- a service is only written
+      // onto it when it is paid for, which is what is happening here -- so the
+      // quote and the receipt are both taken from the resolved pick.
+      const service = chosenAgreementType(c);
+      const q = this.quote(service);
       const now = new Date();
       const tx = await this.txModel.create({
         transactionId: await this.nextId('TXN'),
@@ -667,7 +766,7 @@ export class PaymentsService {
         customerId: owner?._id ?? null,
         customerName: userDisplayName(owner),
         customerEmail: owner?.email ?? null,
-        service: c.agreementType ?? null,
+        service,
         serviceGroup: q.serviceGroup,
         amount: q.amount,
         currency: q.currency,
@@ -680,6 +779,7 @@ export class PaymentsService {
       });
       // Recorded as the staff member who did it.
       RequestContext.set('statusReason', `Marked as paid by staff (${tx.transactionId})`);
+      this.commitChosenService(c);
       c.paymentCompleted = true;
       c.paymentStatus = PaymentStatus.COMPLETED;
       if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.NOT_PAID) {
