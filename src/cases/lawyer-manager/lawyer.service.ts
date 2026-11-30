@@ -2545,8 +2545,10 @@ export class LawyerService {
   /**
    * The lawyer's own assignments, one row per case with the side they act
    * for and that side's stage. `active`: every assigned case not archived
-   * (dashboard + Active Cases). `archived`: completed and archived cases
-   * (Archived Cases; completed ones show as "Recently Completed").
+   * (dashboard + Active Cases). `archived` (Archived Cases): every archived
+   * case on the platform, whether or not this lawyer acted on it, plus the
+   * lawyer's own completed cases ("Recently Completed" until archived).
+   * Rows for cases the lawyer did not act on have `assignedToMe: false`.
    */
   async assignments(
     userId: string,
@@ -2554,26 +2556,33 @@ export class LawyerService {
   ) {
     const ids = await this.resolveLawyerIds(userId);
     const mine = new Set(ids.map(String));
-    const workflowStatus =
+    // The solicitor each partner chose, or (older cases) the one a case
+    // manager assigned; sideFor() below settles which applies.
+    const assignedToMe = {
+      $or: [
+        ...assignedLawyerFilter(ids).$or,
+        { assignedLawyerP1: { $in: ids } },
+        { assignedLawyerP2: { $in: ids } },
+      ],
+    };
+
+    const filter =
       scope === 'archived'
-        ? { $in: [CaseWorkflowStatus.COMPLETED, CaseWorkflowStatus.ARCHIVED] }
-        : { $nin: [CaseWorkflowStatus.CANCELLED, CaseWorkflowStatus.ARCHIVED] };
+        ? {
+            $or: [
+              { workflowStatus: CaseWorkflowStatus.ARCHIVED },
+              { $and: [assignedToMe, { workflowStatus: CaseWorkflowStatus.COMPLETED }] },
+            ],
+          }
+        : {
+            $and: [
+              assignedToMe,
+              { workflowStatus: { $nin: [CaseWorkflowStatus.CANCELLED, CaseWorkflowStatus.ARCHIVED] } },
+            ],
+          };
 
     const cases = await this.caseModel
-      .find({
-        $and: [
-          {
-            // The solicitor each partner chose, or (older cases) the one a
-            // case manager assigned; sideFor() below settles which applies.
-            $or: [
-              ...assignedLawyerFilter(ids).$or,
-              { assignedLawyerP1: { $in: ids } },
-              { assignedLawyerP2: { $in: ids } },
-            ],
-          },
-          { workflowStatus },
-        ],
-      })
+      .find(filter)
       .populate('owner', 'firstName middleName lastName email')
       .populate('invitedUser', 'firstName middleName lastName email')
       .sort({ updatedAt: -1, createdAt: -1 })
@@ -2583,7 +2592,18 @@ export class LawyerService {
     return cases
       .map((c: any) => {
         const side = sideFor(c, mine);
-        return side ? toAssignmentRow(c, side) : null;
+        if (side) return { ...toAssignmentRow(c, side), assignedToMe: true };
+        // An archived case this lawyer did not act on: shown from Partner 1's
+        // side, with no side of its own.
+        if (scope === 'archived' && c.workflowStatus === CaseWorkflowStatus.ARCHIVED) {
+          return {
+            ...toAssignmentRow(c, 'P1'),
+            side: null,
+            dateAssigned: null,
+            assignedToMe: false,
+          };
+        }
+        return null;
       })
       .filter(Boolean);
   }

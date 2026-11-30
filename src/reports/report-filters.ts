@@ -4,7 +4,7 @@
 
 import { BadRequestException } from '@nestjs/common';
 import { Types } from 'mongoose';
-import { SERVICE_GROUP_TYPES, ServiceGroup, WORKFLOW_ORDER } from '../tracking/labels';
+import { SERVICE_GROUP_TYPES, SERVICE_SUBTYPE_TYPES, ServiceGroup, WORKFLOW_ORDER } from '../tracking/labels';
 
 const TZ = 'Europe/London';
 
@@ -13,6 +13,9 @@ export type ReportFilters = {
   from: Date | null;
   to: Date | null; // exclusive
   serviceGroups: ServiceGroup[];
+  // Exact agreement types, when the filter picked a sub-type (the two
+  // cohabitation living arrangements). Narrows within serviceGroups.
+  agreementTypes: string[];
   statuses: string[];
   caseManagerId: string | null; // 'unassigned' or an id
   firmId: string | null;
@@ -111,9 +114,17 @@ const idOrNull = (v: any) => (typeof v === 'string' && Types.ObjectId.isValid(v)
 export function parseFilters(q: Record<string, any>, opts: { maxPageSize?: number } = {}): ReportFilters {
   const range = String(q.range || 'all');
   const { from, to } = resolveRange(range, q.from, q.to);
-  const serviceGroups = list(q.service)
-    .map((s) => s.toUpperCase())
-    .filter((s): s is ServiceGroup => s in SERVICE_GROUP_TYPES);
+  const picked = list(q.service).map((s) => s.toUpperCase());
+  const agreementTypes = picked
+    .filter((s) => s in SERVICE_SUBTYPE_TYPES)
+    .flatMap((s) => SERVICE_SUBTYPE_TYPES[s]);
+  const serviceGroups = [
+    ...new Set(
+      picked
+        .map((s) => (s in SERVICE_SUBTYPE_TYPES ? 'COHABITATION' : s))
+        .filter((s): s is ServiceGroup => s in SERVICE_GROUP_TYPES),
+    ),
+  ];
   const statuses = list(q.status)
     .map((s) => s.toUpperCase())
     .filter((s) => WORKFLOW_ORDER.includes(s));
@@ -124,6 +135,7 @@ export function parseFilters(q: Record<string, any>, opts: { maxPageSize?: numbe
     from,
     to,
     serviceGroups,
+    agreementTypes,
     statuses,
     caseManagerId: q.caseManager === 'unassigned' ? 'unassigned' : idOrNull(q.caseManager),
     firmId: idOrNull(q.firm),
@@ -152,6 +164,7 @@ export function dateMatch(f: ReportFilters, field: string) {
 }
 
 export function serviceTypes(f: ReportFilters): (string | null)[] | null {
+  if (f.agreementTypes.length) return f.agreementTypes;
   if (!f.serviceGroups.length) return null;
   return f.serviceGroups.flatMap((g) => SERVICE_GROUP_TYPES[g]);
 }

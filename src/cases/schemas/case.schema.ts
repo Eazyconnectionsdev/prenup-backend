@@ -44,7 +44,11 @@ export const AGREEMENT_TYPES = [
   'prenup-civil',
   'postnup-marriage',
   'postnup-civil',
+  // Legacy: cohabitation cases from before the living-arrangement question.
   'cohabitation',
+  // Cohabitation, split by the couple's living arrangement.
+  'cohabitation-living',
+  'cohabitation-planning',
   'help-choose',
 ] as const;
 

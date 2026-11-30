@@ -24,6 +24,9 @@ import {
 } from '../cases/case-roles';
 import { getNextSeq } from '../utils/case-number.util';
 import { chosenAgreementType } from '../cases/service-pricing';
+
+// Front-end pages Stripe Checkout may return to.
+const CHECKOUT_RETURN_PATHS = ['/onboarding', '/dashboard2'];
 import { AGREEMENT_TYPE_LABELS, SERVICE_GROUP_LABELS, serviceGroupOf } from '../tracking/labels';
 import {
   PAID_STATUSES,
@@ -152,7 +155,7 @@ export class PaymentsService {
     };
   }
 
-  async createCheckout(caseId: string, user: any) {
+  async createCheckout(caseId: string, user: any, returnPath?: string) {
     const c = await this.loadCaseFor(caseId, user);
     if (this.isPaid(c)) throw new BadRequestException('This case has already been paid for');
     // The service is only written onto the case by the payment this starts, so
@@ -179,7 +182,7 @@ export class PaymentsService {
     }
     try {
       await this.closeEarlierCheckouts(c, payerId, stripe);
-      return await this.openCheckout(c, payer, q, stripe);
+      return await this.openCheckout(c, payer, q, stripe, returnPath);
     } catch (err) {
       await releasePaymentClaim(this.roleModels, String(c._id));
       throw err;
@@ -270,9 +273,12 @@ export class PaymentsService {
     return { caseModel: this.caseModel as any, userModel: this.userModel as any };
   }
 
-  private async openCheckout(c: any, payer: any, q: any, stripe: any) {
+  private async openCheckout(c: any, payer: any, q: any, stripe: any, returnPath?: string) {
     const transactionId = await this.nextId('TXN');
     const front = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/$/, '');
+    // Where Stripe sends the applicant back: only pages that run the
+    // agreement-selection flow, never an arbitrary path.
+    const back = CHECKOUT_RETURN_PATHS.includes(returnPath ?? '') ? returnPath! : '/onboarding';
 
     const tx = await this.txModel.create({
       transactionId,
@@ -322,8 +328,8 @@ export class PaymentsService {
         client_reference_id: String(c._id),
         metadata,
         payment_intent_data: { metadata },
-        success_url: `${front}/onboarding?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${front}/onboarding?payment=cancelled`,
+        success_url: `${front}${back}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${front}${back}?payment=cancelled`,
       },
       { idempotencyKey: transactionId },
     );
