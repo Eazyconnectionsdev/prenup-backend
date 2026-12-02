@@ -539,40 +539,57 @@ export class MailService implements OnModuleInit {
     }
   }
 
+  /**
+   * The case manager returned the case to the couple. Each partner is sent
+   * only the note the case manager wrote for them (`notes.p1` for the case
+   * owner, `notes.p2` for the invited partner).
+   */
   async sendCaseReturnedToDraft(
     caseDoc: any,
-    reason: string,
+    notes: { p1?: string; p2?: string },
   ) {
     if (!caseDoc) return;
 
     const owner = await this.resolveEmail(caseDoc.owner);
     const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
 
-    const recipients = Array.from(
-      new Set([owner, invited].filter((x): x is string => !!x)),
-    );
-
-    if (!recipients.length) return;
+    const escape = (v: string) =>
+      v
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/\n/g, '<br/>');
 
     const subject = 'Action Required: Your Case Has Been Returned to Draft';
-    const text = `Your case has been returned to draft by the Case Manager.\n\nReason:\n${reason}\n\nPlease log in, review your information, make the required amendments, and resubmit your forms.`;
-    const html = buildEmailHtml({
-      eyebrow: 'Action Required',
-      heading: 'Case Returned to Draft',
-      icon: '✏️',
-      body: `Your case has been reviewed by the Case Manager and returned to draft status.<br/><br/>
-             <strong>Reason:</strong><br/>${reason}<br/><br/>
-             Please log in, review your information, make the required amendments, and resubmit your forms.`,
-      ctaLabel: 'Review & Resubmit',
-      ctaUrl: '#',
-      footerNote: 'Please action this as soon as possible to avoid delays.',
-    });
+    const mailFor = (note: string) => {
+      const own = note.trim();
+      const text = own
+        ? `Your case has been returned to draft by the Case Manager.\n\nNote for you from your Case Manager:\n${own}\n\nPlease log in, review your information, make the required amendments, and resubmit your forms.`
+        : `Your case has been returned to draft by the Case Manager so that some changes can be made.\n\nThere is nothing specific for you to change, but please log in, check your information and approve the final review again once your partner has made their changes.`;
+      const html = buildEmailHtml({
+        eyebrow: 'Action Required',
+        heading: 'Case Returned to Draft',
+        icon: '✏️',
+        body: own
+          ? `Your case has been reviewed by the Case Manager and returned to draft status.<br/><br/>
+             <strong>Note for you from your Case Manager:</strong><br/>${escape(own)}<br/><br/>
+             Please log in, review your information, make the required amendments, and resubmit your forms.`
+          : `Your case has been reviewed by the Case Manager and returned to draft status so that some changes can be made.<br/><br/>
+             There is nothing specific for you to change, but please log in, check your information and approve the final review again once your partner has made their changes.`,
+        ctaLabel: 'Review & Resubmit',
+        ctaUrl: '#',
+        footerNote: 'Please action this as soon as possible to avoid delays.',
+      });
+      return { subject, text, html };
+    };
 
-    await Promise.all(
-      recipients.map((email) =>
-        this.sendRaw({ to: email, subject, text, html }).catch(() => null),
-      ),
-    );
+    const sends: Promise<unknown>[] = [];
+    if (owner) sends.push(this.sendRaw({ to: owner, ...mailFor(notes.p1 ?? '') }).catch(() => null));
+    if (invited && invited !== owner) {
+      sends.push(this.sendRaw({ to: invited, ...mailFor(notes.p2 ?? '') }).catch(() => null));
+    }
+    await Promise.all(sends);
   }
 
   async sendCaseApproved(caseDoc: any) {

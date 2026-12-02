@@ -25,6 +25,7 @@ import { RolesGuard } from '../../common/roles.guard';
 import { CaseManagerService } from './case-manager.service';
 
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
+import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
 import { ReturnDraftDto } from './dto/return-draft.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
 import { CreateNoteDto } from './dto/create-note.dto';
@@ -239,6 +240,18 @@ export class CaseManagerController {
     return this.caseManagerService.availableLawyers(
       caseId,
     );
+  }
+
+  @Post(':caseId/reassign-lawyer')
+  @UseGuards(CmActionGuard)
+  @CmAction('lawyer-change')
+  async reassignLawyer(
+    @Req() req,
+    @Param('caseId') caseId: string,
+    @Body() dto: ReassignLawyerDto,
+  ) {
+    const user = this.ensureUser(req);
+    return this.caseManagerService.reassignLawyer(caseId, dto, user.id);
   }
 
   @Post(':caseId/assign-lawyers')

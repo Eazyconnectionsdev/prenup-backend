@@ -1055,6 +1055,14 @@ export class Case {
   })
   cmReturnReason?: string | null;
 
+  // The case manager's note to each partner when the case was returned to
+  // draft. Each partner is shown and emailed only their own.
+  @Prop({
+    type: Object,
+    default: null,
+  })
+  cmReturnNotes?: { p1?: string; p2?: string } | null;
+
   // =====================================================
   // CLIENT CONFIRMATION
   // =====================================================

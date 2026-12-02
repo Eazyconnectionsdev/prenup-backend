@@ -121,7 +121,7 @@ export function parseFilters(q: Record<string, any>, opts: { maxPageSize?: numbe
   const serviceGroups = [
     ...new Set(
       picked
-        .map((s) => (s in SERVICE_SUBTYPE_TYPES ? 'COHABITATION' : s))
+        .map((s) => (s in SERVICE_SUBTYPE_TYPES ? s.split('_')[0].replace(/^PRENUP$/, 'PRENUPTIAL').replace(/^POSTNUP$/, 'POSTNUPTIAL') : s))
         .filter((s): s is ServiceGroup => s in SERVICE_GROUP_TYPES),
     ),
   ];

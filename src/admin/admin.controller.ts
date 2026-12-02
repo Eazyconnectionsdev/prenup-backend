@@ -81,14 +81,16 @@ export class AdminController {
     @Query('limit') limit = '50',
     @Query('status') status?: string,
     @Query('search') search?: string,
+    @Query('plan') plan?: string,
   ) {
     const user = this.ensureUser(req);
     if (!this.isAdmin(user)) throw new BadRequestException('Admin only');
     return this.adminService.listCases(
       Number(page) || 1,
-      Number(limit) || 50,
+      Math.min(Number(limit) || 50, 200),
       status,
       search,
+      plan,
     );
   }
 

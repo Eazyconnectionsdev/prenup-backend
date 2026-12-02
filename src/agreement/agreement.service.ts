@@ -531,6 +531,20 @@ export class AgreementService {
     };
   }
 
+  /**
+   * Releases the agreement check-out on a case if one of `userIds` holds it
+   * (used when a partner's lawyer is replaced, so the new lawyer is not
+   * locked out by the old one). Returns whether a lock was released.
+   */
+  async releaseLockHeldBy(caseId: string, userIds: string[]): Promise<boolean> {
+    const ids = userIds.filter((id) => Types.ObjectId.isValid(id)).map((id) => new Types.ObjectId(id));
+    if (!ids.length) return false;
+    const res = await this.lockModel
+      .deleteOne({ caseId: new Types.ObjectId(caseId), lockedBy: { $in: ids } })
+      .exec();
+    return (res?.deletedCount ?? 0) > 0;
+  }
+
   async lawyerCheckOut(
     caseId: string,
     lawyerId: string,
