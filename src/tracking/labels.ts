@@ -23,6 +23,23 @@ export const WORKFLOW_STATUS_LABELS: Record<string, string> = {
 
 export const WORKFLOW_ORDER = Object.keys(WORKFLOW_STATUS_LABELS);
 
+// The statuses the report spec defines, always shown in the reports. The
+// other four are shown only when a case is actually in one, so the totals
+// still add up.
+export const REPORT_STATUSES = [
+  'NOT_PAID',
+  'DRAFT',
+  'COUPLE_SUBMITTED',
+  'CM_APPROVED',
+  'PRE_LAWYER_PENDING',
+  'LAWYERS_ASSIGNED',
+  'LAWYER_REVIEW',
+  'LAWYER_REVIEW_COMPLETED',
+  'LAWYER_ILA_PENDING',
+  'COMPLETED',
+  'CANCELLED',
+];
+
 export const PAYMENT_STATUS_LABELS: Record<string, string> = {
   PENDING: 'Pending',
   INITIATED: 'Initiated',
@@ -55,9 +72,14 @@ export const SERVICE_GROUP_TYPES: Record<ServiceGroup, (string | null)[]> = {
   UNDECIDED: ['help-choose', null],
 };
 
-// Service Type filter sub-types, narrower than a group: cohabitation split by
-// the couple's living arrangement.
+// Service Type filter sub-types, narrower than a group: each exact service
+// (prenup / postnup by marriage or civil partnership, cohabitation by the
+// couple's living arrangement).
 export const SERVICE_SUBTYPE_TYPES: Record<string, string[]> = {
+  PRENUP_MARRIAGE: ['prenup-marriage'],
+  PRENUP_CIVIL: ['prenup-civil'],
+  POSTNUP_MARRIAGE: ['postnup-marriage'],
+  POSTNUP_CIVIL: ['postnup-civil'],
   COHABITATION_LIVING: ['cohabitation-living'],
   COHABITATION_PLANNING: ['cohabitation-planning'],
 };

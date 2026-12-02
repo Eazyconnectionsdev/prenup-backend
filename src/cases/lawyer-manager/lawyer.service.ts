@@ -2659,14 +2659,8 @@ export class LawyerService {
     c.p2ConfirmedAt =
       new Date();
 
-    if (
-      c.p1Confirmed &&
-      c.p2Confirmed
-    ) {
-      c.workflowStatus =
-        CaseWorkflowStatus.LAWYER_REVIEW_COMPLETED;
-    }
-
+    // Records the confirmation only. It used to move the case to
+    // LAWYER_REVIEW_COMPLETED, which would skip the lawyers' own review.
     await c.save();
 
     return c;

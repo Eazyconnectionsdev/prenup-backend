@@ -211,26 +211,88 @@ export class AdminService {
   }
 
   // ---------------- Cases -----------------
-  async listCases(page = 1, limit = 50, status?: string, search?: string) {
+  /**
+   * The admin's case list. Filters combine:
+   *   status  a workflow status, or RETURNED_TO_DRAFT (a draft the case
+   *           manager sent back)
+   *   plan    the service (agreementType); cases with none are Prenup —
+   *           Marriage, the default
+   *   search  Case ID, either applicant's name or email, or the invited
+   *           partner's name or email
+   */
+  async listCases(
+    page = 1,
+    limit = 50,
+    status?: string,
+    search?: string,
+    plan?: string,
+  ) {
     const skip = (page - 1) * limit;
 
-    const filter: any = {};
+    const and: any[] = [];
 
-    if (status) {
+    if (status && status.toUpperCase() !== 'ALL') {
       const normalized = status.toUpperCase();
       const validStatuses = Object.values(CaseWorkflowStatus) as string[];
-      if (!validStatuses.includes(normalized)) {
+      if (normalized === 'RETURNED_TO_DRAFT') {
+        and.push({
+          workflowStatus: CaseWorkflowStatus.DRAFT,
+          cmReturnReason: { $nin: [null, ''] },
+        });
+      } else if (validStatuses.includes(normalized)) {
+        and.push({ workflowStatus: normalized });
+      } else {
         throw new BadRequestException(`Invalid status: ${status}`);
       }
-      filter.workflowStatus = normalized;
     }
 
-    if (search?.trim()) {
-      filter.$or = [
-        { caseNumber: { $regex: search.trim(), $options: 'i' } },
-        { title:      { $regex: search.trim(), $options: 'i' } },
-      ];
+    if (plan && plan !== 'ALL') {
+      and.push(
+        plan === 'prenup-marriage'
+          ? {
+              $or: [
+                { agreementType: { $in: ['prenup-marriage', 'help-choose', null, ''] } },
+                { agreementType: { $exists: false } },
+              ],
+            }
+          : { agreementType: plan },
+      );
     }
+
+    const q = (search ?? '').trim();
+    if (q) {
+      const esc = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(esc(q), 'i');
+      const words = q.split(/\s+/).filter(Boolean);
+      // "Jane Smith" also matches first name Jane + last name Smith.
+      const userOr: any[] = [{ firstName: re }, { lastName: re }, { email: re }];
+      if (words.length > 1) {
+        userOr.push({
+          firstName: new RegExp(esc(words[0]), 'i'),
+          lastName: new RegExp(esc(words.slice(1).join(' ')), 'i'),
+        });
+      }
+      const people = await this.userModel
+        .find({ $or: userOr })
+        .select('_id')
+        .limit(500)
+        .lean()
+        .exec();
+      const ids = people.map((u: any) => u._id);
+      and.push({
+        $or: [
+          { caseNumber: re },
+          { title: re },
+          { invitedEmail: re },
+          { 'partnerInviteDetails.firstName': re },
+          { 'partnerInviteDetails.lastName': re },
+          { 'partnerInviteDetails.email': re },
+          ...(ids.length ? [{ owner: { $in: ids } }, { invitedUser: { $in: ids } }] : []),
+        ],
+      });
+    }
+
+    const filter: any = and.length ? { $and: and } : {};
 
     const [docs, total] = await Promise.all([
       this.caseModel

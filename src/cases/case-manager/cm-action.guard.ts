@@ -27,11 +27,13 @@ import { Case, CaseWorkflowStatus } from '../schemas/case.schema';
  *   pre-lawyer the older "case manager assigns the lawyers" step. Only after
  *              approval, before the lawyers start.
  *   archive    only a completed case.
+ *   lawyer-change  replace one partner's lawyer: after approval, while the
+ *              lawyers are still working (not once the case is completed).
  *
  * review, casework and pre-lawyer also need the case to be assigned to the
  * acting case manager; an admin may act on any case manager's case.
  */
-export type CmActionKind = 'review' | 'casework' | 'pre-lawyer' | 'archive';
+export type CmActionKind = 'review' | 'casework' | 'pre-lawyer' | 'archive' | 'lawyer-change';
 
 export const CM_ACTION_KEY = 'cmAction';
 export const CmAction = (kind: CmActionKind) => SetMetadata(CM_ACTION_KEY, kind);
@@ -43,6 +45,16 @@ const PRE_LAWYER = [
   CaseWorkflowStatus.PRE_LAWYER_PENDING,
   CaseWorkflowStatus.PRE_LAWYER_COMPLETED,
   CaseWorkflowStatus.LAWYERS_ASSIGNED,
+] as string[];
+
+// While the lawyers are working: a lawyer can be replaced on either side.
+export const LAWYER_CHANGE_STAGES = [
+  ...PRE_LAWYER,
+  CaseWorkflowStatus.LAWYER_REVIEW,
+  CaseWorkflowStatus.LAWYER_REVIEW_COMPLETED,
+  CaseWorkflowStatus.LAWYER_ILA_PENDING,
+  CaseWorkflowStatus.LAWYER_SIGNOFF_COMPLETE,
+  CaseWorkflowStatus.LAWYER_CLIENT_CONFIRMATION,
 ] as string[];
 
 const NOT_HANDED_OVER = [
@@ -95,6 +107,11 @@ export function assertCmMayAct(
       'This case is no longer with the case manager for review (current stage: ' +
         status.replace(/_/g, ' ').toLowerCase() +
         ').',
+    );
+  }
+  if (kind === 'lawyer-change' && !LAWYER_CHANGE_STAGES.includes(status)) {
+    throw new BadRequestException(
+      "A partner's lawyer can be changed after the case manager has approved the case and before the case is completed.",
     );
   }
   if (kind === 'pre-lawyer' && !PRE_LAWYER.includes(status)) {
