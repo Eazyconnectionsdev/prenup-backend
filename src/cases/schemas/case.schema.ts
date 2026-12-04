@@ -1208,6 +1208,18 @@ export class Case {
   })
   abandonedAt?: Date | null;
 
+  // =====================================================
+  // INACTIVITY REMINDERS (CaseInactivityReminderService)
+  // Written without touching updatedAt, which is what "inactive" is read
+  // from. The count starts again after any activity.
+  // =====================================================
+
+  @Prop({ type: Date, default: null })
+  inactivityReminderSentAt?: Date | null;
+
+  @Prop({ type: Number, default: 0 })
+  inactivityReminderCount?: number;
+
   @Prop({
     type: Types.ObjectId,
     ref: 'User',
