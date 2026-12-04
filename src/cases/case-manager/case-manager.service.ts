@@ -585,7 +585,7 @@ export class CaseManagerService {
     );
 
     await this.mailService
-      .sendCaseReturnedToDraft(caseDoc, { p1: p1Note, p2: p2Note })
+      .sendCaseReturnedToDraft(caseDoc, { p1: p1Note, p2: p2Note }, userId)
       .catch(() => null);
 
     return {
@@ -712,7 +712,9 @@ export class CaseManagerService {
 
     // The approval is saved by now; a mail problem must not report it as
     // failed (the case manager would only be refused on trying again).
-    await this.mailService.sendCaseApproved(caseDoc).catch(() => null);
+    await this.mailService
+      .sendCaseApproved(caseDoc, { comments: dto?.comments ?? null, actorId: userId })
+      .catch(() => null);
 
     return {
       success: true,

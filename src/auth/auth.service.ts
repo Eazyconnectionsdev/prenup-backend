@@ -116,8 +116,10 @@ export class AuthService {
 
     // attempt to send OTP email (don't fail registration if emailing fails)
     try {
+      // EM-001: the welcome email carries the code.
       await this.mailService.sendVerificationOtp(user.email, otp, {
         expiresAt: expires,
+        firstName: user.firstName,
       });
     } catch (err) {
       // log and continue; user can resend OTP
@@ -533,8 +535,23 @@ export class AuthService {
       };
     }
 
-    // The partner chose their own password on the registration form, so there
-    // is nothing to send them: a password is never put in an email.
+    // Same email as invited: the invitation link proved it, so there is no
+    // code to send. They get the welcome email instead (EM-003). Their
+    // password is never put in an email.
+    try {
+      const inviter = await this.userModel
+        .findById(caseDoc.owner)
+        .select('firstName lastName')
+        .lean()
+        .exec();
+      await this.mailService.sendPartnerWelcome(email, {
+        firstName,
+        inviterName:
+          [(inviter as any)?.firstName, (inviter as any)?.lastName].filter(Boolean).join(' ').trim() || null,
+      });
+    } catch (err) {
+      this.logger.error('Failed to send the partner welcome email', err as any);
+    }
 
     // Capture registration location for the invited partner (fire-and-forget)
     void this.locationService.capture(createdId, ip, 'registration');

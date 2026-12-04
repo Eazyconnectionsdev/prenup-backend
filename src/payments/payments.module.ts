@@ -10,11 +10,13 @@ import {
   ProcessedStripeEventSchema,
 } from './schemas/payment-transaction.schema';
 import { PaymentsService } from './payments.service';
+import { MailModule } from '../mail/mail.module';
 import { AdminPaymentsController, PaymentsController } from './payments.controller';
 
 @Global()
 @Module({
   imports: [
+    MailModule,
     MongooseModule.forFeature([
       { name: PaymentTransaction.name, schema: PaymentTransactionSchema },
       { name: ProcessedStripeEvent.name, schema: ProcessedStripeEventSchema },

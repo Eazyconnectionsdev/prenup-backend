@@ -24,6 +24,7 @@ import {
 } from '../cases/case-roles';
 import { getNextSeq } from '../utils/case-number.util';
 import { chosenAgreementType } from '../cases/service-pricing';
+import { MailService } from '../mail/mail.service';
 
 // Front-end pages Stripe Checkout may return to.
 const CHECKOUT_RETURN_PATHS = ['/onboarding', '/dashboard2'];
@@ -58,7 +59,37 @@ export class PaymentsService {
     @InjectModel(Case.name) private readonly caseModel: Model<CaseDocument>,
     @InjectModel(User.name) private readonly userModel: Model<any>,
     @InjectModel('Counter') private readonly counterModel: Model<any>,
+    private readonly mailService: MailService,
   ) {}
+
+  /**
+   * Email the customer about a transaction once. The claim on
+   * `customerNotifiedAt` is atomic, so two callers finishing the same
+   * checkout (the webhook and the return page) send one email. A mail
+   * problem is logged; it never fails the payment.
+   */
+  private async notifyCustomerOnce(
+    tx: PaymentTransactionDocument,
+    send: (to: string, firstName: string | null) => Promise<unknown>,
+    payerId?: string | null,
+  ) {
+    try {
+      const claimed = await this.txModel.updateOne(
+        { _id: tx._id, customerNotifiedAt: null },
+        { $set: { customerNotifiedAt: new Date() } },
+      );
+      if (!claimed.modifiedCount) return;
+      const id = payerId || (tx.customerId ? String(tx.customerId) : null);
+      const user: any = id && Types.ObjectId.isValid(id)
+        ? await this.userModel.findById(id).select('email firstName').lean()
+        : null;
+      const to = user?.email || tx.customerEmail;
+      if (!to) return;
+      await send(to, user?.firstName ?? null);
+    } catch (err: any) {
+      this.logger.error(`Could not email the customer about ${tx.transactionId}: ${err?.message || err}`);
+    }
+  }
 
 
   get configured() {
@@ -481,10 +512,22 @@ export class PaymentsService {
     tx.failureCode = null;
     await tx.save();
 
-    await this.markCasePaid(
-      c,
-      `Payment confirmed by Stripe (${tx.transactionId})`,
-      String(tx.createdBy ?? tx.customerId ?? session.metadata?.userId ?? '') || null,
+    const payerId = String(tx.createdBy ?? tx.customerId ?? session.metadata?.userId ?? '') || null;
+    await this.markCasePaid(c, `Payment confirmed by Stripe (${tx.transactionId})`, payerId);
+
+    // EM-004: payment confirmation and receipt, to the payer.
+    const paid = tx;
+    await this.notifyCustomerOnce(
+      paid,
+      (to, firstName) =>
+        this.mailService.sendPaymentConfirmed(to, {
+          firstName,
+          paymentId: paid.transactionId,
+          amount: formatMoney(paid.amount, paid.currency),
+          paidAt: paid.paidAt,
+          serviceName: (c.agreementType && (AGREEMENT_TYPE_LABELS as any)[c.agreementType]) || null,
+        }),
+      payerId,
     );
     return tx;
   }
@@ -525,7 +568,15 @@ export class PaymentsService {
 
     const err = pi.last_payment_error || {};
     const now = new Date();
-    await this.txModel.create({
+    // A declined card stays on the checkout page, which shows the error and
+    // lets them try again, so a burst of declines sends one email.
+    const recentlyFailed = await this.txModel.exists({
+      caseId: c._id,
+      type: TransactionType.PAYMENT,
+      status: TransactionStatus.FAILED,
+      failedAt: { $gte: new Date(now.getTime() - 30 * 60 * 1000) },
+    });
+    const failed = await this.txModel.create({
       transactionId: await this.nextId('TXN'),
       type: TransactionType.PAYMENT,
       status: TransactionStatus.FAILED,
@@ -557,6 +608,20 @@ export class PaymentsService {
         c.paymentStatus = PaymentStatus.FAILED;
         await c.save();
       });
+      // Payment failed: payment action required, to the payer.
+      if (!recentlyFailed) {
+        await this.notifyCustomerOnce(
+          failed,
+          (to, firstName) =>
+            this.mailService.sendPaymentFailed(to, {
+              firstName,
+              amount: failed.amount ? formatMoney(failed.amount, failed.currency) : null,
+              reason: failed.failureReason,
+              attemptedAt: now,
+            }),
+          parent?.createdBy ? String(parent.createdBy) : null,
+        );
+      }
       // A declined card leaves the checkout page open for another try, so
       // the claim stays until that page closes (expireSession). Only a
       // checkout that is over (a bank payment that failed later) frees it,

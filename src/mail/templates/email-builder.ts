@@ -1,15 +1,18 @@
 // src/mail/templates/email-builder.ts
-// Modern, responsive email layout template for Lets Prenup
+// Modern, responsive email layout template for Let's Prenup
+
+export interface EmailHighlightBox {
+  title?: string;
+  content: string;
+  type?: 'info' | 'success' | 'warning' | 'alert';
+}
 
 export interface EmailLayoutOptions {
   eyebrow?: string;       // small uppercase label above the heading
   heading: string;        // large bold heading
   icon?: string;          // emoji displayed below the heading
-  highlightBox?: {        // optional stylized info callout
-    title?: string;
-    content: string;
-    type?: 'info' | 'success' | 'warning' | 'alert';
-  };
+  highlightBox?: EmailHighlightBox;   // optional stylized info callout
+  highlightBoxes?: Array<EmailHighlightBox | null | undefined>; // more callouts, after highlightBox; empty ones are skipped
   body: string;           // main body copy (may contain safe HTML like <strong>)
   detailsList?: Array<{   // key-value pair list (e.g. Case ID, Submitter, Date)
     label: string;
@@ -26,6 +29,7 @@ export function buildLetsPrenupEmailHtml(opts: EmailLayoutOptions): string {
     heading,
     icon,
     highlightBox,
+    highlightBoxes,
     body,
     detailsList,
     ctaLabel,
@@ -33,7 +37,7 @@ export function buildLetsPrenupEmailHtml(opts: EmailLayoutOptions): string {
     footerNote,
   } = opts;
 
-  // Lets Prenup Brand Palette
+  // Let's Prenup Brand Palette
   const BRAND_ROSE = '#E28691';
   const BRAND_DARK = '#0F172A';
   const TEXT_PRIMARY = '#1E293B';
@@ -57,27 +61,29 @@ export function buildLetsPrenupEmailHtml(opts: EmailLayoutOptions): string {
     ? `<div style="margin:16px 0 12px;font-size:42px;line-height:1;">${icon}</div>`
     : '';
 
-  // 3. Highlight callout box (e.g. Next Steps, Warning, Feedback)
-  let highlightHtml = '';
-  if (highlightBox) {
-    const boxStyles = {
-      info: { bg: '#F0F9FF', border: '#BAE6FD', text: '#0369A1', title: '#0C4A6E' },
-      success: { bg: '#F0FDF4', border: '#BBF7D0', text: '#15803D', title: '#14532D' },
-      warning: { bg: '#FFFBEB', border: '#FDE68A', text: '#B45309', title: '#78350F' },
-      alert: { bg: '#FEF2F2', border: '#FECACA', text: '#B91C1C', title: '#7F1D1D' },
-    };
-    const s = boxStyles[highlightBox.type || 'info'];
-    highlightHtml = `
+  // 3. Highlight callout boxes (e.g. Next Steps, Notes from your partner)
+  const boxStyles = {
+    info: { bg: '#F0F9FF', border: '#BAE6FD', text: '#0369A1', title: '#0C4A6E' },
+    success: { bg: '#F0FDF4', border: '#BBF7D0', text: '#15803D', title: '#14532D' },
+    warning: { bg: '#FFFBEB', border: '#FDE68A', text: '#B45309', title: '#78350F' },
+    alert: { bg: '#FEF2F2', border: '#FECACA', text: '#B91C1C', title: '#7F1D1D' },
+  };
+  const highlightHtml = [highlightBox, ...(highlightBoxes || [])]
+    .filter((b): b is EmailHighlightBox => !!b && !!b.content)
+    .map((box) => {
+      const s = boxStyles[box.type || 'info'];
+      return `
       <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:20px 0;background:${s.bg};border:1px solid ${s.border};border-left:4px solid ${s.text};border-radius:6px;">
         <tr>
           <td style="padding:14px 18px;text-align:left;">
-            ${highlightBox.title ? `<p style="margin:0 0 6px;font-size:13px;font-weight:700;color:${s.title};">${highlightBox.title}</p>` : ''}
-            <p style="margin:0;font-size:13px;line-height:1.6;color:${s.text};">${highlightBox.content}</p>
+            ${box.title ? `<p style="margin:0 0 6px;font-size:13px;font-weight:700;color:${s.title};">${box.title}</p>` : ''}
+            <p style="margin:0;font-size:13px;line-height:1.6;color:${s.text};">${box.content}</p>
           </td>
         </tr>
       </table>
     `;
-  }
+    })
+    .join('');
 
   // 4. Details key-value list (e.g. Case Number, Date, Partner Name)
   let detailsHtml = '';
@@ -144,12 +150,12 @@ export function buildLetsPrenupEmailHtml(opts: EmailLayoutOptions): string {
         <table cellpadding="0" cellspacing="0" border="0" align="center" style="margin:0 auto 24px;">
           <tr>
             <td align="center" valign="middle" style="padding-right:12px;">
-              <img src="cid:company-logo@letsprenup" width="44" height="44" alt="Lets Prenup Logo"
+              <img src="cid:company-logo@letsprenup" width="44" height="44" alt="Let&#39;s Prenup Logo"
                    style="display:block;width:44px;height:44px;max-width:44px;border:0;outline:none;" />
             </td>
             <td align="center" valign="middle">
               <span style="font-family:Georgia,'Times New Roman',serif;font-size:26px;font-weight:700;letter-spacing:0.5px;color:${BRAND_DARK};line-height:1;">
-                Lets <span style="color:${BRAND_ROSE};">Prenup</span>
+                Let&#39;s <span style="color:${BRAND_ROSE};">Prenup</span>
               </span>
             </td>
           </tr>
@@ -180,9 +186,9 @@ export function buildLetsPrenupEmailHtml(opts: EmailLayoutOptions): string {
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:580px;margin-top:24px;">
           <tr>
             <td align="center" style="font-size:12px;color:${TEXT_MUTED};line-height:1.6;padding-bottom:20px;">
-              <p style="margin:0 0 6px;">&copy; ${new Date().getFullYear()} <strong>Lets Prenup</strong>. All rights reserved.</p>
+              <p style="margin:0 0 6px;">&copy; ${new Date().getFullYear()} <strong>Let&#39;s Prenup</strong>. All rights reserved.</p>
               <p style="margin:0;font-size:11px;color:#94A3B8;">
-                This is an automated notification regarding your prenuptial agreement on Lets Prenup.<br/>
+                This is an automated notification regarding your prenuptial agreement on Let&#39;s Prenup.<br/>
                 If you have questions, please reach out to our team at support@letsprenup.com
               </p>
             </td>

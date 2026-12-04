@@ -5,29 +5,86 @@ import Mail from 'nodemailer/lib/mailer';
 import AWS from 'aws-sdk';
 import { ConfigService } from '@nestjs/config';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import * as fs from 'fs';
 import * as path from 'path';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { getDisplayCaseId } from '../utils/case-number.util';
+import { WORKFLOW_STATUS_LABELS } from '../tracking/labels';
 import { buildLetsPrenupEmailHtml, EmailLayoutOptions } from './templates/email-builder';
+import {
+  buildCmNewCaseForReviewEmail,
+  buildCmCaseReadyForYourReviewEmail,
+  buildCmCaseAssignedToYouEmail,
+  buildCmPreLawyerCompletedEmail,
+  buildCmReturnedForCorrectionsEmail,
+  buildCmApprovedConfirmationEmail,
+} from './templates/case-manager.templates';
 import {
   buildPartnerInviteEmail,
   buildPartnerJoinedEmail,
   buildPartnerReminderEmail,
   buildHandshakeReviewRequestEmail,
   buildSubmissionPendingPartnerEmail,
-  buildPartnerChangesRequestedEmail,
+  buildPartnerMakingChangesEmail,
+  buildPartnerMadeChangesEmail,
+  buildUpdatedFormsSubmittedEmail,
   buildMutualSubmitCompletedEmail,
-  buildCaseManagerAlertEmail,
 } from './templates/partner-workflow.templates';
+import {
+  buildWelcomeVerificationEmail,
+  buildPartnerWelcomeEmail,
+  buildPaymentConfirmedEmail,
+  buildPaymentFailedEmail,
+  buildCoupleCaseManagerAssignedEmail,
+  buildCaseReturnedForCorrectionsEmail,
+  buildCaseApprovedByCaseManagerEmail,
+  buildPreLawyerQuestionnaireCompletedEmail,
+  buildLawyerSelectedByYouEmail,
+  buildPartnerSelectedLawyerEmail,
+  buildLawyerSelectedNotificationEmail,
+  buildBothLawyersSelectedEmail,
+  buildLawyerAssignedByCaseManagerEmail,
+  buildInactivityReminderEmail,
+  buildInactiveCasesReportEmail,
+  InactiveCaseRow,
+  LawyerSelectedNotes,
+} from './templates/couple.templates';
+import { BRAND, BRAND_HTML, esc, formatEmailDate } from './templates/template-utils';
 
 // ---------------------------------------------------------------------------
-// Shared HTML email layout – matches Lets Prenup brand design
+// Shared HTML email layout – matches Let's Prenup brand design
 // ---------------------------------------------------------------------------
 function buildEmailHtml(opts: EmailLayoutOptions): string {
   return buildLetsPrenupEmailHtml(opts);
 }
+
+/** A user as the emails need them. */
+interface MailUser {
+  id: string;
+  email: string | null;
+  name: string;
+  firstName?: string;
+  role?: string;
+  active?: boolean;
+}
+
+/**
+ * Pages in the client portal that emails link to. Partner 1 and Partner 2
+ * use the same paths for their own steps.
+ */
+export const CLIENT_PATHS = {
+  dashboard: '/dashboard',
+  finalReview: '/dashboard/final-review-confirmation',
+  preLawyerQuestionnaire: '/dashboard/lawyer-questionaries',
+  lawyerSelection: '/dashboard/lawyer-selection',
+} as const;
+
+/** Stage names as the case manager portal shows them. */
+const stageLabel = (status?: string | null) =>
+  status === 'COUPLE_SUBMITTED'
+    ? 'Case Manager Review'
+    : (status && WORKFLOW_STATUS_LABELS[status]) || status || 'Unknown';
 
 @Injectable()
 export class MailService implements OnModuleInit {
@@ -142,10 +199,12 @@ export class MailService implements OnModuleInit {
     return fallback ?? null;
   }
 
-  async sendInvite(to: string, inviteUrl: string, opts?: { inviterName?: string; personalMessage?: string; targetWeddingDate?: string; existingAccount?: boolean }) {
-    const inviterName = opts?.inviterName || 'Your Partner';
+  /** EM-002: the invitation to Partner 2. */
+  async sendInvite(to: string, inviteUrl: string, opts?: { inviterName?: string; partnerName?: string; personalMessage?: string; targetWeddingDate?: string; existingAccount?: boolean }) {
+    const inviterName = opts?.inviterName || 'Your partner';
     const { subject, text, html } = buildPartnerInviteEmail({
       inviterName,
+      partnerName: opts?.partnerName,
       inviteUrl,
       personalMessage: opts?.personalMessage,
       targetWeddingDate: opts?.targetWeddingDate,
@@ -154,7 +213,7 @@ export class MailService implements OnModuleInit {
     return this.sendRaw({ to, subject, text, html });
   }
 
-  async sendPartnerInvite(to: string, inviteUrl: string, opts?: { inviterName?: string; personalMessage?: string; targetWeddingDate?: string; existingAccount?: boolean }) {
+  async sendPartnerInvite(to: string, inviteUrl: string, opts?: { inviterName?: string; partnerName?: string; personalMessage?: string; targetWeddingDate?: string; existingAccount?: boolean }) {
     return this.sendInvite(to, inviteUrl, opts);
   }
 
@@ -176,90 +235,161 @@ export class MailService implements OnModuleInit {
     return this.sendRaw({ to, subject, text, html });
   }
 
-  async sendHandshakeReviewRequest(to: string, recipientName: string, submitterName: string, caseId: string, reviewUrl: string) {
+  /**
+   * EM-005, reviewer's copy: Partner 1 sent the information to Partner 2 for
+   * the first time. `notes` is the sender's message, if they wrote one.
+   */
+  async sendHandshakeReviewRequest(to: string, recipientName: string, submitterName: string, caseId: string, reviewUrl: string, notes?: string | null) {
     const { subject, text, html } = buildHandshakeReviewRequestEmail({
       recipientName: recipientName || 'there',
-      submitterName: submitterName || 'Your Partner',
+      submitterName: submitterName || 'Your partner',
       caseId: caseId || 'N/A',
       reviewUrl,
+      notes,
     });
     return this.sendRaw({ to, subject, text, html });
   }
 
-  async sendSubmissionPendingPartner(to: string, submitterName: string, partnerName: string, caseId: string, caseUrl: string) {
+  /** EM-005, sender's copy: your information is with your partner. */
+  async sendSubmissionPendingPartner(to: string, submitterName: string, partnerName: string, caseId: string, caseUrl: string, notes?: string | null) {
     const { subject, text, html } = buildSubmissionPendingPartnerEmail({
       submitterName: submitterName || 'there',
-      partnerName: partnerName || 'Your Partner',
+      partnerName: partnerName || 'your partner',
       caseId: caseId || 'N/A',
       caseUrl,
-    });
-    return this.sendRaw({ to, subject, text, html });
-  }
-
-  async sendPartnerChangesRequested(to: string, recipientName: string, partnerName: string, caseId: string, reason: string, editUrl: string) {
-    const { subject, text, html } = buildPartnerChangesRequestedEmail({
-      recipientName: recipientName || 'there',
-      partnerName: partnerName || 'Your Partner',
-      caseId: caseId || 'N/A',
-      reason: reason || 'Please review and adjust your entries.',
-      editUrl,
+      notes,
     });
     return this.sendRaw({ to, subject, text, html });
   }
 
   /**
-   * MUTUAL EMAIL: Sent to BOTH User 1 and User 2 when Handshake review is approved!
+   * Corrections requested: the reviewer chose "Make Changes". Sent to the
+   * partner who had sent the information.
+   */
+  async sendPartnerMakingChanges(to: string, recipientName: string, partnerName: string, caseId: string, dashboardUrl: string, notes?: string | null) {
+    const { subject, text, html } = buildPartnerMakingChangesEmail({
+      recipientName: recipientName || 'there',
+      partnerName: partnerName || 'Your partner',
+      caseId: caseId || 'N/A',
+      dashboardUrl,
+      notes,
+    });
+    return this.sendRaw({ to, subject, text, html });
+  }
+
+  /**
+   * Corrected questionnaire resubmitted: sent to the partner who now reviews
+   * it, with the note explaining the changes.
+   */
+  async sendPartnerMadeChanges(to: string, recipientName: string, partnerName: string, caseId: string, reviewUrl: string, notes?: string | null) {
+    const { subject, text, html } = buildPartnerMadeChangesEmail({
+      recipientName: recipientName || 'there',
+      partnerName: partnerName || 'Your partner',
+      caseId: caseId || 'N/A',
+      reviewUrl,
+      notes,
+    });
+    return this.sendRaw({ to, subject, text, html });
+  }
+
+  /** Corrected questionnaire resubmitted: the resubmitting partner's copy. */
+  async sendUpdatedFormsSubmitted(to: string, submitterName: string, partnerName: string, caseId: string, caseUrl: string, notes?: string | null) {
+    const { subject, text, html } = buildUpdatedFormsSubmittedEmail({
+      submitterName: submitterName || 'there',
+      partnerName: partnerName || 'your partner',
+      caseId: caseId || 'N/A',
+      caseUrl,
+      notes,
+    });
+    return this.sendRaw({ to, subject, text, html });
+  }
+
+  /**
+   * EM-006: both partners approved the final review. Sent to each of them.
+   * There is no client page for the draft yet, so the button opens the
+   * dashboard unless a link is given.
    */
   async sendMutualSubmitCompleted(caseDoc: any, draftAgreementUrl?: string) {
     if (!caseDoc) return;
     const caseId = getDisplayCaseId(caseDoc);
-    const appUrl = this.config.get('APP_SERVER_URL') || this.config.get('APP_BASE_URL') || '';
-    const rawId = caseDoc._id ? String(caseDoc._id) : caseDoc.id ? String(caseDoc.id) : null;
-    const url = draftAgreementUrl || (rawId ? `${appUrl}/cases/${rawId}` : appUrl);
+    const url = draftAgreementUrl || this.appUrl(CLIENT_PATHS.dashboard);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
 
-    const ownerEmail = await this.resolveEmail(caseDoc.owner);
-    const invitedEmail = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-
-    const ownerName = (caseDoc.owner as any)?.firstName || 'Applicant 1';
-    const invitedName = (caseDoc.invitedUser as any)?.firstName || (caseDoc.partnerInviteDetails as any)?.firstName || 'Applicant 2';
-
-    // 1. Send to Owner
-    if (ownerEmail) {
-      const email1 = buildMutualSubmitCompletedEmail({
-        userName: ownerName,
-        partnerName: invitedName,
+    const sends: Promise<unknown>[] = [];
+    if (p1?.email) {
+      const mail = buildMutualSubmitCompletedEmail({
+        userName: p1.firstName || 'there',
+        partnerName: p2?.firstName || 'your partner',
         caseId,
         draftAgreementUrl: url,
       });
-      await this.sendRaw({ to: ownerEmail, subject: email1.subject, text: email1.text, html: email1.html }).catch(() => null);
+      sends.push(this.sendRaw({ to: p1.email, ...mail }).catch(() => null));
     }
-
-    // 2. Send to Invited Partner
-    if (invitedEmail) {
-      const email2 = buildMutualSubmitCompletedEmail({
-        userName: invitedName,
-        partnerName: ownerName,
+    if (p2?.email && p2.email !== p1?.email) {
+      const mail = buildMutualSubmitCompletedEmail({
+        userName: p2.firstName || 'there',
+        partnerName: p1?.firstName || 'your partner',
         caseId,
         draftAgreementUrl: url,
       });
-      await this.sendRaw({ to: invitedEmail, subject: email2.subject, text: email2.text, html: email2.html }).catch(() => null);
+      sends.push(this.sendRaw({ to: p2.email, ...mail }).catch(() => null));
     }
+    await Promise.all(sends);
   }
 
-  async sendVerificationOtp(email: string, otp: string, opts?: { expiresAt?: Date }) {
-    const expiry = opts?.expiresAt
-      ? `This code expires at ${opts.expiresAt.toLocaleString()}.`
+  /** EM-001: welcome and email verification code (also used for a resend). */
+  async sendVerificationOtp(email: string, otp: string, opts?: { expiresAt?: Date; firstName?: string | null }) {
+    const minutes = opts?.expiresAt ? Math.max(1, Math.round((opts.expiresAt.getTime() - Date.now()) / 60_000)) : null;
+    const expiryText = minutes
+      ? `This code expires in ${minutes} minute${minutes === 1 ? '' : 's'}.`
       : 'This code expires shortly.';
-    const subject = 'Your Lets Prenup Verification Code';
-    const text = `Your verification code: ${otp}\n${expiry}`;
-    const html = buildEmailHtml({
-      eyebrow: 'Email Verification',
-      heading: `Your Code: ${otp}`,
-      icon: '✉️',
-      body: `Use the verification code above to confirm your email address.<br/><br/>${expiry}<br/><br/>If you did not request this, please ignore this email.`,
-      footerNote: 'Never share this code with anyone.',
+    const mail = buildWelcomeVerificationEmail({ firstName: opts?.firstName, otp, expiryText });
+    return this.sendRaw({ to: email, ...mail });
+  }
+
+  /**
+   * EM-003: Partner 2 registered from the invitation with the invited email
+   * address, which the invitation link already proved, so there is no code
+   * to send: this is their welcome.
+   */
+  async sendPartnerWelcome(to: string, opts: { firstName?: string | null; inviterName?: string | null }) {
+    const mail = buildPartnerWelcomeEmail({
+      firstName: opts.firstName,
+      inviterName: opts.inviterName,
+      dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
     });
-    return this.sendRaw({ to: email, subject, text, html });
+    return this.sendRaw({ to, ...mail });
+  }
+
+  /** EM-004: payment confirmation and receipt, to the payer. */
+  async sendPaymentConfirmed(
+    to: string,
+    p: { firstName?: string | null; paymentId: string; amount: string; paidAt?: Date | string | null; serviceName?: string | null },
+  ) {
+    const mail = buildPaymentConfirmedEmail({
+      firstName: p.firstName,
+      paymentId: p.paymentId,
+      amount: p.amount,
+      paymentDate: formatEmailDate(p.paidAt ?? new Date()),
+      serviceName: p.serviceName,
+      dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+    });
+    return this.sendRaw({ to, ...mail });
+  }
+
+  /** Payment failed: payment action required, to the payer. */
+  async sendPaymentFailed(
+    to: string,
+    p: { firstName?: string | null; amount?: string | null; reason?: string | null; attemptedAt?: Date | null },
+  ) {
+    const mail = buildPaymentFailedEmail({
+      firstName: p.firstName,
+      amount: p.amount,
+      reason: p.reason,
+      attemptedAt: formatEmailDate(p.attemptedAt ?? new Date()),
+      dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+    });
+    return this.sendRaw({ to, ...mail });
   }
 
   async sendReset(email: string, resetUrl: string, opts?: { expiryHours?: number }) {
@@ -267,13 +397,13 @@ export class MailService implements OnModuleInit {
     const validity = hours
       ? `This link is valid for ${hours} hour${hours === 1 ? '' : 's'} and can only be used once.`
       : 'This link is valid for a limited time and can only be used once.';
-    const subject = 'Reset Your Lets Prenup Password';
+    const subject = `Reset Your ${BRAND} Password`;
     const text = `We received a request to reset your password.\nClick the link to proceed: ${resetUrl}\n\n${validity}\n\nIf you did not request this, please ignore this email.`;
     const html = buildEmailHtml({
       eyebrow: 'Password Reset',
       heading: 'Reset Your Password',
       icon: '🔑',
-      body: `We received a request to reset the password for your Lets Prenup account.<br/><br/>Click the button below to choose a new password.<br/><br/>${validity}`,
+      body: `We received a request to reset the password for your ${BRAND_HTML} account.<br/><br/>Click the button below to choose a new password.<br/><br/>${validity}`,
       ctaLabel: 'Reset Password',
       ctaUrl: resetUrl,
       footerNote: 'If you did not request a password reset, you can safely ignore this email and your password will stay the same.',
@@ -282,13 +412,13 @@ export class MailService implements OnModuleInit {
   }
 
   async sendPasswordChanged(email: string) {
-    const subject = 'Your Lets Prenup Password Was Changed';
-    const text = `Your Lets Prenup password was just changed.\n\nIf this wasn't you, please reset your password immediately and contact support.`;
+    const subject = `Your ${BRAND} Password Was Changed`;
+    const text = `Your ${BRAND} password was just changed.\n\nIf this wasn't you, please reset your password immediately and contact support.`;
     const html = buildEmailHtml({
       eyebrow: 'Security Alert',
       heading: 'Your Password Was Changed',
       icon: '🔒',
-      body: `The password for your Lets Prenup account (<strong>${email}</strong>) was just changed.<br/><br/>You can now sign in with your new password.`,
+      body: `The password for your ${BRAND_HTML} account (<strong>${esc(email)}</strong>) was just changed.<br/><br/>You can now sign in with your new password.`,
       footerNote: `If you did not make this change, please reset your password immediately and contact support.`,
     });
     return this.sendRaw({ to: email, subject, text, html });
@@ -306,13 +436,13 @@ export class MailService implements OnModuleInit {
       s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const validity = `The password link is valid for ${opts.expiryHours} hour${opts.expiryHours === 1 ? '' : 's'} and can only be used once.`;
     const firm = opts.companyName ? ` for ${opts.companyName}` : '';
-    const subject = 'Welcome to Lets Prenup: your lawyer account is ready';
-    const text = `Hello ${opts.name},\n\nA Lets Prenup lawyer account has been created for you${firm}.\n\nSign in with this email address (${to}): ${opts.loginUrl}\n\nChoose your own password here: ${opts.setPasswordUrl}\n\n${validity}\n\nIf you were not expecting this, you can ignore this email.`;
+    const subject = `Welcome to ${BRAND}: Your Lawyer Account Is Ready`;
+    const text = `Hello ${opts.name},\n\nA ${BRAND} lawyer account has been created for you${firm}.\n\nSign in with this email address (${to}): ${opts.loginUrl}\n\nChoose your own password here: ${opts.setPasswordUrl}\n\n${validity}\n\nIf you were not expecting this, you can ignore this email.`;
     const html = buildEmailHtml({
       eyebrow: 'Welcome',
       heading: 'Your Lawyer Account Is Ready',
       icon: '⚖️',
-      body: `Hello ${escape(opts.name)},<br/><br/>A Lets Prenup lawyer account has been created for you${opts.companyName ? ` for <strong>${escape(opts.companyName)}</strong>` : ''}.<br/><br/>Sign in with this email address (<strong>${escape(to)}</strong>) at <a href="${escape(opts.loginUrl)}">${escape(opts.loginUrl)}</a>.<br/><br/>Use the button below to choose your own password. ${validity}`,
+      body: `Hello ${escape(opts.name)},<br/><br/>A ${BRAND_HTML} lawyer account has been created for you${opts.companyName ? ` for <strong>${escape(opts.companyName)}</strong>` : ''}.<br/><br/>Sign in with this email address (<strong>${escape(to)}</strong>) at <a href="${escape(opts.loginUrl)}">${escape(opts.loginUrl)}</a>.<br/><br/>Use the button below to choose your own password. ${validity}`,
       ctaLabel: 'Set Your Password',
       ctaUrl: opts.setPasswordUrl,
       footerNote: 'If you were not expecting this email, you can safely ignore it.',
@@ -320,32 +450,189 @@ export class MailService implements OnModuleInit {
     return this.sendRaw({ to, subject, text, html });
   }
 
-  async sendFirstPhaseCompletedForCase(caseDoc: any) {
+  /**
+   * EM-010: both partners have submitted the pre-lawyer questionnaire and
+   * each has chosen a lawyer. Each partner is told the name of their own
+   * lawyer. (This replaced the old "First Phase Completed" email, which asked
+   * them to do the step they had just finished.)
+   */
+  async sendFirstPhaseCompletedForCase(caseDoc: any, lawyerNames?: { p1?: string | null; p2?: string | null }) {
     if (!caseDoc) return;
     const caseId = getDisplayCaseId(caseDoc);
-    if (!caseId || caseId === 'N/A') return;
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-    const recipients = Array.from(new Set([owner, invited].filter((x): x is string => !!x)));
-    if (recipients.length === 0) return;
-    const subject = `First Phase Completed — Case ${caseId}`;
-    const text = `The first phase of questionnaires has been submitted for case ${caseId}. Please proceed to the pre-lawyer questionnaire and select a lawyer.`;
-    const html = buildEmailHtml({
-      eyebrow: 'Phase 1 Complete',
-      heading: 'Great Progress!',
-      icon: '✅',
-      body: `The first phase of questionnaires has been submitted for case <strong>${caseId}</strong>.<br/><br/>The next step is to complete the pre-lawyer questionnaire and choose your lawyer. Log in to continue.`,
-      ctaLabel: 'Continue to Next Step',
-      ctaUrl: '#',
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const dashboardUrl = this.appUrl(CLIENT_PATHS.dashboard);
+    const sends: Promise<unknown>[] = [];
+    if (p1?.email) {
+      const mail = buildBothLawyersSelectedEmail({
+        firstName: p1.firstName,
+        partnerName: p2?.firstName || 'your partner',
+        caseId,
+        lawyerName: lawyerNames?.p1,
+        dashboardUrl,
+      });
+      sends.push(this.sendRaw({ to: p1.email, ...mail }).catch(() => null));
+    }
+    if (p2?.email && p2.email !== p1?.email) {
+      const mail = buildBothLawyersSelectedEmail({
+        firstName: p2.firstName,
+        partnerName: p1?.firstName || 'your partner',
+        caseId,
+        lawyerName: lawyerNames?.p2,
+        dashboardUrl,
+      });
+      sends.push(this.sendRaw({ to: p2.email, ...mail }).catch(() => null));
+    }
+    await Promise.all(sends);
+  }
+
+  /** EM-011 / EM-012: you completed your pre-lawyer questionnaire. */
+  async sendPreLawyerQuestionnaireCompleted(to: string, p: { firstName?: string | null; caseId: string; chosenLawyer?: string | null }) {
+    const mail = buildPreLawyerQuestionnaireCompletedEmail({
+      firstName: p.firstName,
+      caseId: p.caseId,
+      chosenLawyer: p.chosenLawyer,
+      selectionUrl: this.appUrl(CLIENT_PATHS.lawyerSelection),
+      dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
     });
-    await Promise.all(recipients.map(r => this.sendRaw({ to: r, subject, text, html }).catch(() => null)));
+    return this.sendRaw({ to, ...mail });
+  }
+
+  /**
+   * A partner chose their lawyer. The lawyer gets the case notes, the partner
+   * who chose gets a confirmation, and the other partner is told (without the
+   * lawyer's name: each side's advice is independent).
+   */
+  async sendLawyerSelected(
+    caseDoc: any,
+    p: {
+      side: 'P1' | 'P2';
+      lawyer: { name?: string; firstName?: string; workEmail?: string; directEmail?: string; publicEmail?: string; company?: any };
+      questionnaireDone: boolean;
+      otherHasChosen: boolean;
+      service?: string | null;
+      stage?: string | null;
+    },
+  ) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const id = String(caseDoc?._id ?? caseDoc?.id ?? '');
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const chooser = p.side === 'P1' ? p1 : p2;
+    const other = p.side === 'P1' ? p2 : p1;
+    const lawyerName = p.lawyer?.name || [p.lawyer?.firstName].filter(Boolean).join(' ') || 'your lawyer';
+    const firmName = p.lawyer?.company && typeof p.lawyer.company === 'object' ? p.lawyer.company.name : null;
+    const lawyerEmail = [p.lawyer?.workEmail, p.lawyer?.directEmail, p.lawyer?.publicEmail]
+      .map((e) => (typeof e === 'string' ? e.trim() : ''))
+      .find((e) => e.includes('@'));
+
+    const sends: Promise<unknown>[] = [];
+    if (lawyerEmail) {
+      const wedding = caseDoc?.partnerInviteDetails?.targetWeddingDate;
+      const notes: LawyerSelectedNotes = {
+        clientName: chooser?.name || (p.side === 'P1' ? 'Partner 1' : 'Partner 2'),
+        clientEmail: chooser?.email,
+        clientPhone: chooser?.phone,
+        partnerName: other?.name,
+        side: p.side === 'P1' ? 'Partner 1' : 'Partner 2',
+        service: p.service,
+        weddingDate: wedding ? formatEmailDate(wedding) : null,
+        stage: p.stage || stageLabel(caseDoc?.workflowStatus),
+      };
+      const mail = buildLawyerSelectedNotificationEmail({
+        lawyerName,
+        caseId,
+        caseUrl: `${this.frontendUrl()}/lawyer/assigned-cases/case/${id}`,
+        notes,
+      });
+      sends.push(this.sendRaw({ to: lawyerEmail, ...mail }).catch(() => null));
+    } else {
+      this.logger.warn(`Case ${caseId}: the chosen lawyer has no email address, so they were not told`);
+    }
+    if (chooser?.email) {
+      const mail = buildLawyerSelectedByYouEmail({
+        firstName: chooser.firstName,
+        caseId,
+        lawyerName,
+        firmName,
+        questionnaireDone: p.questionnaireDone,
+        questionnaireUrl: this.appUrl(CLIENT_PATHS.preLawyerQuestionnaire),
+        dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+      });
+      sends.push(this.sendRaw({ to: chooser.email, ...mail }).catch(() => null));
+    }
+    if (other?.email && other.email !== chooser?.email) {
+      const mail = buildPartnerSelectedLawyerEmail({
+        firstName: other.firstName,
+        partnerName: chooser?.firstName || 'Your partner',
+        caseId,
+        stillToChoose: !p.otherHasChosen,
+        selectionUrl: this.appUrl(CLIENT_PATHS.lawyerSelection),
+        dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+      });
+      sends.push(this.sendRaw({ to: other.email, ...mail }).catch(() => null));
+    }
+    await Promise.all(sends);
+  }
+
+  /** Inactivity reminder to one partner. */
+  async sendInactivityReminder(to: string, p: { firstName?: string | null; caseId: string; daysInactive: number; nextStep: string; path?: string }) {
+    const mail = buildInactivityReminderEmail({
+      firstName: p.firstName,
+      caseId: p.caseId,
+      daysInactive: p.daysInactive,
+      nextStep: p.nextStep,
+      continueUrl: this.appUrl(p.path || CLIENT_PATHS.dashboard),
+    });
+    return this.sendRaw({ to, ...mail });
+  }
+
+  /** Inactive cases report, to every active admin. */
+  async sendInactiveCasesReport(rows: InactiveCaseRow[], thresholdDays: number) {
+    if (!rows.length) return;
+    const admins = await this.userModel
+      .find({ role: { $in: ['admin', 'superadmin'] }, active: { $ne: false } }, { email: 1 })
+      .lean()
+      .exec() as Array<{ email?: string }>;
+    const to = Array.from(new Set(admins.map((a) => a.email?.trim()).filter((e): e is string => !!e)));
+    if (!to.length) {
+      this.logger.warn('Inactive cases report: no active admin to send it to');
+      return;
+    }
+    const mail = buildInactiveCasesReportEmail({ rows, thresholdDays, reportUrl: `${this.frontendUrl()}/admin/cases` });
+    await Promise.all(to.map((email) => this.sendRaw({ to: email, ...mail }).catch(() => null)));
+  }
+
+  /** A link into the client portal. */
+  appUrl(path: string = CLIENT_PATHS.dashboard): string {
+    return `${this.frontendUrl()}${path.startsWith('/') ? path : `/${path}`}`;
+  }
+
+  /** Partner 1 (the case owner) and Partner 2, with first names for greetings. */
+  private async coupleOf(caseDoc: any): Promise<{ p1: (MailUser & { phone?: string }) | null; p2: (MailUser & { phone?: string }) | null }> {
+    const [p1, p2Account] = await Promise.all([
+      this.resolveUser(caseDoc?.owner),
+      this.resolveUser(caseDoc?.invitedUser),
+    ]);
+    let p2 = p2Account;
+    if (!p2 && caseDoc?.invitedEmail && caseDoc?.invitedUser == null) {
+      // Invited but not registered yet: nothing in the review stages reaches
+      // here, but older callers emailed the invited address.
+      const invite = caseDoc?.partnerInviteDetails || {};
+      const name = [invite.firstName, invite.lastName].filter(Boolean).join(' ').trim();
+      p2 = { id: '', email: String(caseDoc.invitedEmail).trim(), name: name || String(caseDoc.invitedEmail), firstName: invite.firstName };
+    }
+    return { p1, p2 };
   }
 
   private async getCaseManagerEmails(): Promise<string[]> {
     try {
       this.logger.debug('Fetching case managers from DB...');
-      // explicit projection is slightly clearer than select()
-      const cms = await this.userModel.find({ role: 'case_manager' }, { email: 1 }).lean().exec() as Array<{ email?: string }>;
+      // Deactivated case managers (active: false) cannot sign in, so they are
+      // not told about new cases. Accounts without the field count as active.
+      const cms = await this.userModel
+        .find({ role: 'case_manager', active: { $ne: false } }, { email: 1 })
+        .lean()
+        .exec() as Array<{ email?: string }>;
       this.logger.debug(`DB returned ${Array.isArray(cms) ? cms.length : 0} case manager docs`);
       const emails = (cms || [])
         .map(c => typeof c?.email === 'string' ? c.email.trim() : null)
@@ -369,257 +656,387 @@ export class MailService implements OnModuleInit {
   }
 
 
-  async sendCaseManagerIntimation(caseDoc: any, overrideRecipients?: string[]) {
-    const caseId = getDisplayCaseId(caseDoc);
-    const recipients = overrideRecipients && overrideRecipients.length ? Array.from(new Set(overrideRecipients)) : await this.getCaseManagerEmails();
-    if (!recipients || recipients.length === 0) return;
-    const subject = `Case Ready for Review — ${caseId}`;
-    const text = `A case requires review and assignment. Case: ${caseId}. Title: ${caseDoc?.title ?? 'N/A'}`;
-    const html = buildEmailHtml({
-      eyebrow: 'Action Required',
-      heading: 'New Case Awaiting Review',
-      icon: '📋',
-      body: `A new case has been submitted and requires your review and assignment.<br/><br/>
-             <strong>Case ID:</strong> ${caseId}<br/>
-             <strong>Title:</strong> ${caseDoc?.title ?? 'N/A'}<br/><br/>
-             Please log in to the admin dashboard to review and assign this case.`,
-      ctaLabel: 'Review Case',
-      ctaUrl: '#',
-    });
-    await Promise.all(recipients.map(r => this.sendRaw({ to: r, subject, text, html }).catch(() => null)));
+  // -------------------------------------------------------------------------
+  // Case manager emails
+  //
+  // The rule: while a case has no case manager, every active case manager is
+  // told about it. Once a case manager is assigned, emails about that case go
+  // to the assigned case manager only.
+  // -------------------------------------------------------------------------
+
+  /** Frontend address for links in emails (APP_SERVER_URL is the API, not the site). */
+  private frontendUrl(): string {
+    return String(this.config.get('APP_BASE_URL') || this.config.get('FRONTEND_URL') || '').replace(/\/+$/, '');
   }
 
-  async sendAgreementSubmittedForCase(caseDoc: any) {
-    if (!caseDoc) return;
-    const appUrl = this.config.get('APP_SERVER_URL') || this.config.get('APP_BASE_URL') || '';
-    const caseId = getDisplayCaseId(caseDoc);
-    const rawId = caseDoc._id ? String(caseDoc._id) : caseDoc.id ? String(caseDoc.id) : null;
-    const caseLink = rawId ? `${appUrl}/cases/${rawId}` : appUrl;
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-    const cms = await this.getCaseManagerEmails();
-    const userRecipients = Array.from(new Set([owner, invited].filter((x): x is string => !!x)));
-    const adminRecipients = cms;
+  /** The case page in the portal of whoever receives the email. */
+  private staffCaseUrl(caseDoc: any, role?: string): string {
+    const id = caseDoc?._id ? String(caseDoc._id) : caseDoc?.id ? String(caseDoc.id) : '';
+    const admin = role === 'admin' || role === 'superadmin';
+    return `${this.frontendUrl()}${admin ? '/admin/cases/' : '/cm/case-manager/cases/'}${id}`;
+  }
 
-    const userSubject = `Agreement Submitted — Case ${caseId}`;
-    const userText = `Hi,\n\nThank you for submitting your responses to the Lets Prenup questionnaire.\n\nA draft of your prenuptial agreement has been generated and will be shared shortly.\n\nYour case manager will contact you within 1–2 business days.\n\nRegards,\nLets Prenup`;
-    const userHtml = buildEmailHtml({
-      eyebrow: 'Submission Confirmed',
-      heading: 'Agreement Submitted!',
-      icon: '📝',
-      body: `Thank you for submitting your responses to the Lets Prenup questionnaire.<br/><br/>
-             A draft of your prenuptial agreement has been generated and will be shared with you shortly.<br/><br/>
-             Your case manager will reach out to you within <strong>1–2 business days</strong>.`,
-      footerNote: 'If you have any questions, please contact your case manager.',
-    });
+  private toMailUser(u: any): MailUser & { phone?: string } {
+    const email = typeof u?.email === 'string' && u.email.trim() ? u.email.trim() : null;
+    const name = [u?.firstName, u?.lastName].filter(Boolean).join(' ').trim() || email || '';
+    return {
+      id: String(u?._id ?? ''),
+      email,
+      name,
+      firstName: typeof u?.firstName === 'string' ? u.firstName.trim() : undefined,
+      role: u?.role,
+      active: u?.active,
+      phone: typeof u?.phone === 'string' && u.phone.trim() ? u.phone.trim() : undefined,
+    };
+  }
 
-    const adminSubject = `Agreement Submitted — Case ${caseId}`;
-    const adminText = `Case ${caseId} has been submitted and locked. View: ${caseLink}`;
-    const adminHtml = buildEmailHtml({
-      eyebrow: 'Case Update',
-      heading: `Case ${caseId} Submitted`,
-      icon: '🔒',
-      body: `Case <strong>${caseId}</strong> has been submitted and is now locked for review.<br/><br/>Please log in to review the submission and proceed with the next steps.`,
-      ctaLabel: 'View Case',
-      ctaUrl: caseLink,
-    });
+  /** A user from a populated document or an id. */
+  private async resolveUser(ref: any): Promise<(MailUser & { phone?: string }) | null> {
+    if (!ref) return null;
+    try {
+      if (typeof ref === 'object' && typeof ref.email === 'string') return this.toMailUser(ref);
+      const id = String(ref?._id ?? ref);
+      if (!Types.ObjectId.isValid(id)) return null;
+      const u = await this.userModel
+        .findById(id)
+        .select('email firstName lastName role active phone')
+        .lean()
+        .exec();
+      return u ? this.toMailUser(u) : null;
+    } catch (err) {
+      this.logger.warn('resolveUser error', err as any);
+      return null;
+    }
+  }
 
-    await Promise.all([
-      ...userRecipients.map(r => this.sendRaw({ to: r, subject: userSubject, text: userText, html: userHtml }).catch(() => null)),
-      ...adminRecipients.map(r => this.sendRaw({ to: r, subject: adminSubject, text: adminText, html: adminHtml }).catch(() => null)),
+  /** Partner 1 / Partner 2 display names for staff emails. */
+  private async partnerNames(caseDoc: any): Promise<[string, string]> {
+    const [p1, p2] = await Promise.all([
+      this.resolveUser(caseDoc?.owner),
+      this.resolveUser(caseDoc?.invitedUser),
     ]);
-  }
-
-  async sendAgreementDocumentLink(caseDoc: any, link: string, overrideRecipients?: string[]) {
-    if (!caseDoc) return;
-    const caseId = getDisplayCaseId(caseDoc);
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-    const recipients = overrideRecipients && overrideRecipients.length ? Array.from(new Set(overrideRecipients)) : Array.from(new Set([owner, invited].filter((x): x is string => !!x)));
-    if (!recipients || recipients.length === 0) return;
-    const subject = `Your Draft Agreement Is Ready — Case ${caseId}`;
-    const text = `Your draft nuptial agreement for case ${caseId} is ready. View the document here: ${link}`;
-    const html = buildEmailHtml({
-      eyebrow: 'Document Ready',
-      heading: 'Your Draft Agreement Is Ready!',
-      icon: '📄',
-      body: `Your draft prenuptial agreement for case <strong>${caseId}</strong> has been prepared and is available for your review.<br/><br/>Click the button below to view and download your document.`,
-      ctaLabel: 'View Document',
-      ctaUrl: link,
-      footerNote: 'Please review the document carefully and contact your case manager if you have any questions.',
-    });
-    await Promise.all(recipients.map(r => this.sendRaw({ to: r, subject, text, html }).catch(() => null)));
-  }
-
-  async sendCaseAssignedNotification(caseDoc: any, manager: { name?: string; email?: string; phone?: string }, overrideRecipients?: string[]) {
-    if (!caseDoc) return;
-    const caseId = getDisplayCaseId(caseDoc);
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-    const recipients = overrideRecipients && overrideRecipients.length ? Array.from(new Set(overrideRecipients)) : Array.from(new Set([owner, invited].filter((x): x is string => !!x)));
-    if (!recipients || recipients.length === 0) return;
-    const subject = `Your Case Manager Has Been Assigned — Case ${caseId}`;
-    const text = `Your case (${caseId}) has been assigned to: ${manager.name ?? 'Case Manager'}${manager.email ? `\nEmail: ${manager.email}` : ''}${manager.phone ? `\nPhone: ${manager.phone}` : ''}`;
-    const html = buildEmailHtml({
-      eyebrow: 'Case Update',
-      heading: 'Your Case Manager Is Assigned!',
-      icon: '👤',
-      body: `A case manager has been assigned to your case <strong>${caseId}</strong>.<br/><br/>
-             <strong>Name:</strong> ${manager.name ?? 'Case Manager'}<br/>
-             ${manager.email ? `<strong>Email:</strong> ${manager.email}<br/>` : ''}
-             ${manager.phone ? `<strong>Phone:</strong> ${manager.phone}<br/>` : ''}
-             <br/>Your case manager will reach out to you shortly to guide you through the next steps.`,
-    });
-    await Promise.all(recipients.map(r => this.sendRaw({ to: r, subject, text, html }).catch(() => null)));
-  }
-
-  async sendLawyerIntro(lawyerEmail: string, caseDoc: any, clientMessage?: string) {
-    if (!lawyerEmail) return;
-    const caseId = getDisplayCaseId(caseDoc);
-    const subject = `New Client Introduction — Case ${caseId} via Lets Prenup`;
-    const clientInfo = caseDoc?.owner?.email ? caseDoc.owner.email : (caseDoc?.invitedEmail ?? 'N/A');
-    const text = `You have been selected as the lawyer for case ${caseId}.\nClient: ${clientInfo}\n\nMessage: ${clientMessage || '(no message)'}`;
-    const html = buildEmailHtml({
-      eyebrow: 'New Client',
-      heading: 'You Have a New Client!',
-      icon: '⚖️',
-      body: `You have been selected as the lawyer for case <strong>${caseId}</strong>.<br/><br/>
-             <strong>Client:</strong> ${clientInfo}<br/><br/>
-             <strong>Client Message:</strong><br/>${clientMessage || '(No message provided)'}`,
-      ctaLabel: 'View Case Details',
-      ctaUrl: '#',
-    });
-    return this.sendRaw({ to: lawyerEmail, subject, text, html }).catch(() => null);
-  }
-
-  async sendLawyerAssignedNotification(
-    caseDoc: any,
-    p1Lawyer: any,
-    p2Lawyer: any,
-  ) {
-    if (!caseDoc) return;
-
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-
-    // User 1
-    if (owner) {
-      await this.sendRaw({
-        to: owner,
-        subject: 'Your Lawyer Has Been Assigned — Lets Prenup',
-        text: `Your lawyer has been assigned.\n\nLawyer: ${p1Lawyer.name}\nFee: ${p1Lawyer.priceText}\n\nYour lawyer will contact you shortly.`,
-        html: buildEmailHtml({
-          eyebrow: 'Lawyer Assigned',
-          heading: 'Your Lawyer Is Ready!',
-          icon: '⚖️',
-          body: `We are pleased to inform you that a lawyer has been assigned to represent you.<br/><br/>
-                 <strong>Lawyer:</strong> ${p1Lawyer.name}<br/>
-                 <strong>Fee:</strong> ${p1Lawyer.priceText}<br/><br/>
-                 Your lawyer will contact you shortly to introduce themselves and discuss the next steps.`,
-        }),
-      });
-    }
-
-    // User 2
-    if (invited) {
-      await this.sendRaw({
-        to: invited,
-        subject: 'Your Lawyer Has Been Assigned — Lets Prenup',
-        text: `Your lawyer has been assigned.\n\nLawyer: ${p2Lawyer.name}\nFee: ${p2Lawyer.priceText}\n\nYour lawyer will contact you shortly.`,
-        html: buildEmailHtml({
-          eyebrow: 'Lawyer Assigned',
-          heading: 'Your Lawyer Is Ready!',
-          icon: '⚖️',
-          body: `We are pleased to inform you that a lawyer has been assigned to represent you.<br/><br/>
-                 <strong>Lawyer:</strong> ${p2Lawyer.name}<br/>
-                 <strong>Fee:</strong> ${p2Lawyer.priceText}<br/><br/>
-                 Your lawyer will contact you shortly to introduce themselves and discuss the next steps.`,
-        }),
-      });
-    }
+    const invite = caseDoc?.partnerInviteDetails;
+    const invited = [invite?.firstName, invite?.lastName].filter(Boolean).join(' ').trim() || caseDoc?.invitedEmail;
+    return [p1?.name || 'Partner 1', p2?.name || invited || 'Partner 2'];
   }
 
   /**
-   * The case manager returned the case to the couple. Each partner is sent
-   * only the note the case manager wrote for them (`notes.p1` for the case
-   * owner, `notes.p2` for the invited partner).
+   * Who hears about a case on the case manager side.
+   * - A case manager is assigned (and still active): that case manager only.
+   * - Otherwise: every active case manager (CASE_MANAGER_EMAILS when the
+   *   database has none). An assigned manager who was deactivated or has no
+   *   email also falls back to everyone, so the case never goes unseen.
    */
-  async sendCaseReturnedToDraft(
-    caseDoc: any,
-    notes: { p1?: string; p2?: string },
-  ) {
-    if (!caseDoc) return;
-
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
-
-    const escape = (v: string) =>
-      v
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/\n/g, '<br/>');
-
-    const subject = 'Action Required: Your Case Has Been Returned to Draft';
-    const mailFor = (note: string) => {
-      const own = note.trim();
-      const text = own
-        ? `Your case has been returned to draft by the Case Manager.\n\nNote for you from your Case Manager:\n${own}\n\nPlease log in, review your information, make the required amendments, and resubmit your forms.`
-        : `Your case has been returned to draft by the Case Manager so that some changes can be made.\n\nThere is nothing specific for you to change, but please log in, check your information and approve the final review again once your partner has made their changes.`;
-      const html = buildEmailHtml({
-        eyebrow: 'Action Required',
-        heading: 'Case Returned to Draft',
-        icon: '✏️',
-        body: own
-          ? `Your case has been reviewed by the Case Manager and returned to draft status.<br/><br/>
-             <strong>Note for you from your Case Manager:</strong><br/>${escape(own)}<br/><br/>
-             Please log in, review your information, make the required amendments, and resubmit your forms.`
-          : `Your case has been reviewed by the Case Manager and returned to draft status so that some changes can be made.<br/><br/>
-             There is nothing specific for you to change, but please log in, check your information and approve the final review again once your partner has made their changes.`,
-        ctaLabel: 'Review & Resubmit',
-        ctaUrl: '#',
-        footerNote: 'Please action this as soon as possible to avoid delays.',
-      });
-      return { subject, text, html };
+  async caseManagerRecipientsFor(caseDoc: any): Promise<{ assigned: MailUser | null; recipients: MailUser[] }> {
+    const ref = caseDoc?.assignedCaseManager;
+    if (ref) {
+      const cm = await this.resolveUser(ref);
+      if (cm?.email && cm.active !== false) return { assigned: cm, recipients: [cm] };
+      this.logger.warn(
+        `Case ${getDisplayCaseId(caseDoc)}: the assigned case manager is inactive or has no email; emailing all case managers instead`,
+      );
+    }
+    const emails = await this.getCaseManagerEmails();
+    return {
+      assigned: null,
+      recipients: emails.map((email) => ({ id: '', email, name: '', role: 'case_manager' })),
     };
+  }
+
+  /**
+   * The case entered Case Manager Review (both partners approved the final
+   * review). No case manager yet: every case manager is asked to pick it up.
+   * Assigned: only that case manager is told it is ready (or back) for review.
+   */
+  async sendCaseManagerIntimation(caseDoc: any, overrideRecipients?: string[]) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const [partner1, partner2] = await this.partnerNames(caseDoc);
+
+    let assigned: MailUser | null = null;
+    let recipients: MailUser[];
+    if (overrideRecipients && overrideRecipients.length) {
+      recipients = Array.from(new Set(overrideRecipients)).map((email) => ({ id: '', email, name: '' }));
+    } else {
+      ({ assigned, recipients } = await this.caseManagerRecipientsFor(caseDoc));
+    }
+    if (!recipients.length) {
+      this.logger.warn(`Case ${caseId} entered Case Manager Review but there is no case manager to email`);
+      return;
+    }
+
+    if (assigned) {
+      const mail = buildCmCaseReadyForYourReviewEmail({
+        caseId,
+        partner1,
+        partner2,
+        caseUrl: this.staffCaseUrl(caseDoc, assigned.role),
+        managerName: assigned.name || 'there',
+        // returnToDraft sets this; the CM approval clears it.
+        resubmitted: !!caseDoc?.cmReturnReason,
+      });
+      await this.sendRaw({ to: assigned.email!, ...mail }).catch(() => null);
+      return;
+    }
+
+    const mail = buildCmNewCaseForReviewEmail({
+      caseId,
+      partner1,
+      partner2,
+      caseUrl: this.staffCaseUrl(caseDoc, 'case_manager'),
+    });
+    await Promise.all(recipients.map((r) => this.sendRaw({ to: r.email!, ...mail }).catch(() => null)));
+  }
+
+  /**
+   * Someone (an admin, or another case manager) assigned the case to a case
+   * manager: tell that case manager. Not sent when they assigned it to
+   * themselves; the caller decides that.
+   */
+  async sendCaseAssignedToCaseManager(caseDoc: any, assignedBy?: any) {
+    if (!caseDoc) return;
+    const cm = await this.resolveUser(caseDoc.assignedCaseManager);
+    if (!cm?.email || cm.active === false) return;
+    const [[partner1, partner2], by] = await Promise.all([
+      this.partnerNames(caseDoc),
+      this.resolveUser(assignedBy),
+    ]);
+    const mail = buildCmCaseAssignedToYouEmail({
+      caseId: getDisplayCaseId(caseDoc),
+      partner1,
+      partner2,
+      caseUrl: this.staffCaseUrl(caseDoc, cm.role),
+      managerName: cm.name || 'there',
+      assignedByName: by?.name || 'An administrator',
+      stageLabel: stageLabel(caseDoc.workflowStatus),
+      inReview: caseDoc.workflowStatus === 'COUPLE_SUBMITTED',
+    });
+    await this.sendRaw({ to: cm.email, ...mail }).catch(() => null);
+  }
+
+  /**
+   * Both partners submitted the pre-lawyer questionnaire and chose their
+   * solicitors. Assigned case manager only; everyone when unassigned.
+   */
+  async sendPreLawyerCompletedToCaseManager(caseDoc: any) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const [[partner1, partner2], { assigned, recipients }] = await Promise.all([
+      this.partnerNames(caseDoc),
+      this.caseManagerRecipientsFor(caseDoc),
+    ]);
+    if (!recipients.length) return;
+    await Promise.all(
+      recipients.map((r) => {
+        const mail = buildCmPreLawyerCompletedEmail({
+          caseId,
+          partner1,
+          partner2,
+          caseUrl: this.staffCaseUrl(caseDoc, r.role),
+          managerName: assigned ? assigned.name : undefined,
+          assigned: !!assigned,
+        });
+        return this.sendRaw({ to: r.email!, ...mail }).catch(() => null);
+      }),
+    );
+  }
+
+  /** Not sent anywhere today; kept, routed like every other case email. */
+  async sendAgreementSubmittedForCase(caseDoc: any) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    // Routed like every other case-manager email (assigned case manager
+    // only, everyone when unassigned).
+    const cms = (await this.caseManagerRecipientsFor(caseDoc)).recipients;
+    const userRecipients = Array.from(new Set([p1?.email, p2?.email].filter((x): x is string => !!x)));
+
+    const userSubject = `Agreement Submitted – Case ${caseId}`;
+    const userText = `Hello,\n\nThank you for submitting your responses to the ${BRAND} questionnaire.\n\nA draft of your prenuptial agreement has been prepared.\n\nYour Case Manager will review it and guide you through the next steps.\n\nTeam ${BRAND}`;
+    const userHtml = buildEmailHtml({
+      eyebrow: 'Submission Confirmed',
+      heading: 'Agreement Submitted',
+      icon: '📝',
+      body: `Thank you for submitting your responses to the ${BRAND_HTML} questionnaire.<br/><br/>
+             A draft of your prenuptial agreement has been prepared. Your Case Manager will review it and guide you through the next steps.`,
+      ctaLabel: 'Go To Your Dashboard',
+      ctaUrl: this.appUrl(CLIENT_PATHS.dashboard),
+    });
+
+    const adminSubject = `Agreement Submitted – Case ${caseId}`;
+    await Promise.all([
+      ...userRecipients.map((r) => this.sendRaw({ to: r, subject: userSubject, text: userText, html: userHtml }).catch(() => null)),
+      ...cms.map((r) => {
+        const link = this.staffCaseUrl(caseDoc, r.role);
+        return this.sendRaw({
+          to: r.email!,
+          subject: adminSubject,
+          text: `Case ${caseId} has been submitted and locked. View: ${link}`,
+          html: buildEmailHtml({
+            eyebrow: 'Case Update',
+            heading: `Case ${esc(caseId)} Submitted`,
+            icon: '🔒',
+            body: `Case <strong>${esc(caseId)}</strong> has been submitted and is now locked for review.<br/><br/>Please sign in to review the submission and proceed with the next steps.`,
+            ctaLabel: 'Open Case',
+            ctaUrl: link,
+          }),
+        }).catch(() => null);
+      }),
+    ]);
+  }
+
+  /** Not sent anywhere today. */
+  async sendAgreementDocumentLink(caseDoc: any, link: string, overrideRecipients?: string[]) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const recipients = overrideRecipients && overrideRecipients.length
+      ? Array.from(new Set(overrideRecipients))
+      : Array.from(new Set([p1?.email, p2?.email].filter((x): x is string => !!x)));
+    if (!recipients.length) return;
+    const subject = `Your Draft Agreement Is Ready – Case ${caseId}`;
+    const text = `Your draft prenuptial agreement for Case ${caseId} is ready. View the document here: ${link}\n\nTeam ${BRAND}`;
+    const html = buildEmailHtml({
+      eyebrow: 'Document Ready',
+      heading: 'Your Draft Agreement Is Ready',
+      icon: '📄',
+      body: `Your draft prenuptial agreement for <strong>Case ${esc(caseId)}</strong> has been prepared and is available for your review.<br/><br/>Click the button below to view and download your document.`,
+      ctaLabel: 'View Your Draft Agreement',
+      ctaUrl: link,
+      footerNote: 'Please review the document carefully and contact your Case Manager if you have any questions.',
+    });
+    await Promise.all(recipients.map((r) => this.sendRaw({ to: r, subject, text, html }).catch(() => null)));
+  }
+
+  /** EM-008: a case manager was assigned to the case. Sent to each partner. */
+  async sendCaseAssignedNotification(caseDoc: any, manager: { name?: string; email?: string | null; phone?: string | null }) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const people = [p1, p2].filter((u): u is MailUser => !!u?.email);
+    const seen = new Set<string>();
+    await Promise.all(
+      people
+        .filter((u) => !seen.has(u.email!) && !!seen.add(u.email!))
+        .map((u) => {
+          const mail = buildCoupleCaseManagerAssignedEmail({
+            firstName: u.firstName,
+            caseId,
+            managerName: manager.name || 'Your Case Manager',
+            managerEmail: manager.email,
+            managerPhone: manager.phone,
+            dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+          });
+          return this.sendRaw({ to: u.email!, ...mail }).catch(() => null);
+        }),
+    );
+  }
+
+  /**
+   * Older flow: a case manager assigned both lawyers (assignLawyers). Each
+   * partner is told about their own lawyer.
+   */
+  async sendLawyerAssignedNotification(caseDoc: any, p1Lawyer: any, p2Lawyer: any) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const sends: Promise<unknown>[] = [];
+    const send = (u: MailUser | null, lawyer: any) => {
+      if (!u?.email || !lawyer) return;
+      const mail = buildLawyerAssignedByCaseManagerEmail({
+        firstName: u.firstName,
+        caseId,
+        lawyerName: lawyer.name || 'Your lawyer',
+        priceText: lawyer.priceText,
+        dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+      });
+      sends.push(this.sendRaw({ to: u.email, ...mail }).catch(() => null));
+    };
+    send(p1, p1Lawyer);
+    if (p2?.email !== p1?.email) send(p2, p2Lawyer);
+    await Promise.all(sends);
+  }
+
+  /** The case manager who receives the copy of their own decision. */
+  private async caseManagerCopyRecipient(caseDoc: any, actorId?: any): Promise<MailUser | null> {
+    const { assigned } = caseDoc?.assignedCaseManager
+      ? await this.caseManagerRecipientsFor(caseDoc)
+      : { assigned: null };
+    if (assigned?.email) return assigned;
+    const actor = await this.resolveUser(actorId);
+    return actor?.email && actor.active !== false ? actor : null;
+  }
+
+  /**
+   * The case manager returned the case to the couple for corrections. Each
+   * partner is sent only the note written for them (`notes.p1` for Partner
+   * 1, `notes.p2` for Partner 2). The case manager gets a copy with both.
+   */
+  async sendCaseReturnedToDraft(caseDoc: any, notes: { p1?: string; p2?: string }, actorId?: any) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const dashboardUrl = this.appUrl(CLIENT_PATHS.dashboard);
 
     const sends: Promise<unknown>[] = [];
-    if (owner) sends.push(this.sendRaw({ to: owner, ...mailFor(notes.p1 ?? '') }).catch(() => null));
-    if (invited && invited !== owner) {
-      sends.push(this.sendRaw({ to: invited, ...mailFor(notes.p2 ?? '') }).catch(() => null));
+    if (p1?.email) {
+      const mail = buildCaseReturnedForCorrectionsEmail({ firstName: p1.firstName, caseId, note: notes.p1, dashboardUrl });
+      sends.push(this.sendRaw({ to: p1.email, ...mail }).catch(() => null));
+    }
+    if (p2?.email && p2.email !== p1?.email) {
+      const mail = buildCaseReturnedForCorrectionsEmail({ firstName: p2.firstName, caseId, note: notes.p2, dashboardUrl });
+      sends.push(this.sendRaw({ to: p2.email, ...mail }).catch(() => null));
+    }
+
+    const cm = await this.caseManagerCopyRecipient(caseDoc, actorId);
+    if (cm?.email) {
+      const [partner1, partner2] = await this.partnerNames(caseDoc);
+      const mail = buildCmReturnedForCorrectionsEmail({
+        caseId,
+        partner1,
+        partner2,
+        caseUrl: this.staffCaseUrl(caseDoc, cm.role),
+        managerName: cm.name || 'there',
+        p1Note: notes.p1,
+        p2Note: notes.p2,
+      });
+      sends.push(this.sendRaw({ to: cm.email, ...mail }).catch(() => null));
     }
     await Promise.all(sends);
   }
 
-  async sendCaseApproved(caseDoc: any) {
+  /**
+   * EM-009: the case passed Case Manager review. Each partner is asked to
+   * complete the pre-lawyer questionnaire and then choose their lawyer; the
+   * case manager gets a copy.
+   */
+  async sendCaseApproved(caseDoc: any, opts?: { comments?: string | null; actorId?: any }) {
     if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const preLawyerUrl = this.appUrl(CLIENT_PATHS.preLawyerQuestionnaire);
 
-    const owner = await this.resolveEmail(caseDoc.owner);
-    const invited = await this.resolveEmail(caseDoc.invitedUser, caseDoc.invitedEmail);
+    const sends: Promise<unknown>[] = [];
+    for (const u of [p1, p2]) {
+      if (!u?.email || (u === p2 && p2?.email === p1?.email)) continue;
+      // The case manager's comments are internal: only their own copy shows them.
+      const mail = buildCaseApprovedByCaseManagerEmail({ firstName: u.firstName, caseId, preLawyerUrl });
+      sends.push(this.sendRaw({ to: u.email, ...mail }).catch(() => null));
+    }
 
-    const recipients = Array.from(
-      new Set([owner, invited].filter((x): x is string => !!x)),
-    );
-
-    if (!recipients.length) return;
-
-    const subject = 'Congratulations — Your Case Has Been Approved!';
-    const text = `Your case has been approved by the Case Manager.\n\nThe review process has been completed successfully.\n\nYour case will now proceed to the next stage of the legal review process.`;
-    const html = buildEmailHtml({
-      eyebrow: 'Case Approved',
-      heading: 'Congratulations!',
-      icon: '✅',
-      body: `Your case has been reviewed and <strong>approved</strong> by the Case Manager.<br/><br/>
-             The review process has been completed successfully.<br/><br/>
-             Your case will now proceed to the next stage of the legal review process. We will keep you updated on any further steps.`,
-      footerNote: 'Thank you for choosing Lets Prenup for your prenuptial agreement.',
-    });
-
-    await Promise.all(
-      recipients.map((email) =>
-        this.sendRaw({ to: email, subject, text, html }).catch(() => null),
-      ),
-    );
+    const cm = await this.caseManagerCopyRecipient(caseDoc, opts?.actorId);
+    if (cm?.email) {
+      const [partner1, partner2] = await this.partnerNames(caseDoc);
+      const mail = buildCmApprovedConfirmationEmail({
+        caseId,
+        partner1,
+        partner2,
+        caseUrl: this.staffCaseUrl(caseDoc, cm.role),
+        managerName: cm.name || 'there',
+        comments: opts?.comments,
+      });
+      sends.push(this.sendRaw({ to: cm.email, ...mail }).catch(() => null));
+    }
+    await Promise.all(sends);
   }
 }
