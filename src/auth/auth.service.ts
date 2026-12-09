@@ -150,6 +150,8 @@ export class AuthService {
 
     await this.usersService.markEmailVerified(user._id.toString());
     await this.usersService.clearEmailVerificationOtp(user._id.toString());
+    // On the case trail too, when the client is already on a case.
+    void this.casesService.recordEmailVerified(user._id.toString());
 
     // Capture login location after first successful verification (fire-and-forget)
     void this.locationService.capture(user._id.toString(), ip, 'login');
@@ -316,6 +318,9 @@ export class AuthService {
     } catch (err) {
       this.logger.error('Failed to send password-changed email', err as any);
     }
+
+    // For the Security & Access log.
+    return user;
   }
 
   /**
@@ -591,6 +596,21 @@ export class AuthService {
   // Utilities
   //
 
+
+  /**
+   * The account a session token belongs to, even after it has expired (the
+   * signature is still checked). Only for recording a logout, never for
+   * access.
+   */
+  async sessionOwner(token?: string | null) {
+    if (!token) return null;
+    try {
+      const payload: any = this.jwtService.verify(token, { ignoreExpiration: true });
+      return payload?.id ? await this.usersService.findById(String(payload.id)) : null;
+    } catch {
+      return null;
+    }
+  }
 
   signUser(user: any): any {
     const payload = { id: user._id.toString(), role: user.role };

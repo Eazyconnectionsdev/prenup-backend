@@ -81,7 +81,7 @@ export class SecurityEventService {
 
   // ── Logins ──
 
-  async loginSucceeded(user: any) {
+  async loginSucceeded(user: any, activity = 'Logged in') {
     await this.record({
       kind: SecurityEventKind.LOGIN,
       category: ActivityCategory.LOGIN,
@@ -90,7 +90,72 @@ export class SecurityEventService {
       userName: userDisplayName(user),
       email: user?.email,
       role: user?.role,
-      activity: 'Logged in',
+      activity,
+    });
+  }
+
+  async loggedOut(user: any) {
+    await this.record({
+      kind: SecurityEventKind.LOGIN,
+      category: ActivityCategory.LOGIN,
+      result: 'SUCCESS',
+      userId: user?._id ?? user?.id,
+      userName: userDisplayName(user),
+      email: user?.email,
+      role: user?.role,
+      activity: 'Logged out',
+      target: '/auth/logout',
+    });
+  }
+
+  /**
+   * A request came in on a session that has run out. Recorded once per
+   * session (`sessionKey`), however many requests the expired page makes.
+   */
+  async sessionExpired(subject: { id: string; role?: string }, sessionKey: string, path?: string) {
+    if (this.seenRecently(`expired|${sessionKey}`, 24 * 60 * 60 * 1000)) return;
+    const user: any = await this.model.db
+      .model('User')
+      .findById(subject.id)
+      .select('firstName middleName lastName email role')
+      .lean()
+      .catch(() => null);
+    await this.record({
+      kind: SecurityEventKind.LOGIN,
+      category: ActivityCategory.LOGIN,
+      // Its own result: not a failed login, and not an unauthorised attempt.
+      result: 'EXPIRED',
+      reason: 'Session expired',
+      userId: subject.id,
+      userName: user ? userDisplayName(user) || null : null,
+      email: user?.email ?? null,
+      role: user?.role ?? subject.role ?? null,
+      activity: 'Session expired',
+      target: path ?? null,
+    });
+  }
+
+  // ── Passwords ──
+
+  /**
+   * A password was reset or set. Recorded once, as a Security & Access event
+   * (never again as an account change).
+   *   subject  whose password it is
+   *   how      what happened, e.g. "Reset password (emailed link)"
+   *   by       who did it, when not the account holder (an admin)
+   */
+  async passwordChanged(subject: any, how: string, by?: any) {
+    const actor = by ?? subject;
+    await this.record({
+      kind: SecurityEventKind.ACTIVITY,
+      category: ActivityCategory.SECURITY,
+      result: 'SUCCESS',
+      userId: actor?._id ?? actor?.id ?? null,
+      userName: actor ? userDisplayName(actor) || null : null,
+      email: actor?.email ?? null,
+      role: actor?.role ?? null,
+      activity: how,
+      target: by ? (subject?.email ?? null) : null,
     });
   }
 

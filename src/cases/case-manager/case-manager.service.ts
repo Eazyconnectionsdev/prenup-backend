@@ -128,7 +128,8 @@ export class CaseManagerService {
       caseId: entry.caseId,
       action: entry.action,
       userId: entry.userId,
-      userRole: 'case_manager',
+      // Left to the audit service, which takes the signed-in user's real role
+      // (an admin acting on a case is not a case manager).
       stage: entry.stage,
       notes: entry.notes,
       changedFields: entry.changedFields,
@@ -987,7 +988,11 @@ export class CaseManagerService {
       stage: 'Lawyer reassigned',
       notes: note,
       changedFields: {
-        [`partner${n}Lawyer`]: { old: before || null, new: dto.lawyerId },
+        // By name, so the trail reads without looking the ids up.
+        [`Partner ${n} lawyer`]: {
+          old: previous ? nameOf(previous) : 'Unassigned',
+          new: nameOf(lawyer),
+        },
         ...(set.workflowStatus ? { workflowStatus: { old: oldStatus, new: set.workflowStatus } } : {}),
       },
     });

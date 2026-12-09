@@ -8,8 +8,11 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Model, Types } from 'mongoose';
 import Stripe from 'stripe';
+import { AUDIT_EVENT } from '../common/audit-log/events/audit.event';
+import { AuditAction, AuditModule } from '../common/audit-log/enum/audit-action.enum';
 import { RequestContext, userDisplayName } from '../common/request-context';
 import { Case, CaseDocument, CaseWorkflowStatus, PaymentStatus } from '../cases/schemas/case.schema';
 import { User } from '../users/schemas/user.schema';
@@ -28,7 +31,7 @@ import { MailService } from '../mail/mail.service';
 
 // Front-end pages Stripe Checkout may return to.
 const CHECKOUT_RETURN_PATHS = ['/onboarding', '/dashboard2'];
-import { AGREEMENT_TYPE_LABELS, SERVICE_GROUP_LABELS, serviceGroupOf } from '../tracking/labels';
+import { AGREEMENT_TYPE_LABELS, paymentLabel, SERVICE_GROUP_LABELS, serviceGroupOf } from '../tracking/labels';
 import {
   PAID_STATUSES,
   PaymentTransaction,
@@ -60,7 +63,58 @@ export class PaymentsService {
     @InjectModel(User.name) private readonly userModel: Model<any>,
     @InjectModel('Counter') private readonly counterModel: Model<any>,
     private readonly mailService: MailService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
+
+  /**
+   * One entry in the case's audit trail (its Audit Log tab). `by` is the
+   * person the entry is about (the payer, or the staff member); entries with
+   * nobody behind them (Stripe events) read as System.
+   */
+  private audit(
+    caseId: any,
+    action: AuditAction,
+    notes: string,
+    opts: {
+      by?: any;
+      /** The payer is always an applicant; staff default to their own role. */
+      payer?: boolean;
+      /** The transaction the entry is about. */
+      entityId?: any;
+      changedFields?: Record<string, { old: any; new: any }>;
+    } = {},
+  ) {
+    if (!caseId) return;
+    const by = opts.by ? String(opts.by) : '';
+    const userId = Types.ObjectId.isValid(by) ? by : null;
+    try {
+      this.eventEmitter.emit(AUDIT_EVENT, {
+        module: AuditModule.PAYMENT,
+        entityType: 'Payment',
+        entityId: opts.entityId ?? caseId,
+        caseId,
+        action,
+        userId,
+        userRole: !userId ? 'System' : opts.payer ? 'end_user' : RequestContext.get()?.user?.role,
+        stage: 'Registration and payment',
+        notes,
+        changedFields: opts.changedFields,
+      });
+    } catch (err) {
+      this.logger.error(`Could not add a payment audit entry for case ${caseId}`, err instanceof Error ? err.stack : String(err));
+    }
+  }
+
+  private serviceName(agreementType?: string | null) {
+    return (agreementType && (AGREEMENT_TYPE_LABELS as any)[agreementType]) || agreementType || 'None';
+  }
+
+  /** Which fee setting priced a service group: the pricing version of the quote. */
+  private pricingBasis(group: string) {
+    if (Number(process.env[`PAYMENT_FEE_GBP_${group}`])) return `PAYMENT_FEE_GBP_${group} setting`;
+    if (Number(process.env.PAYMENT_FEE_GBP)) return 'PAYMENT_FEE_GBP setting';
+    return 'standard fee';
+  }
 
   /**
    * Email the customer about a transaction once. The claim on
@@ -369,10 +423,30 @@ export class PaymentsService {
     tx.providerReference = session.id;
     await tx.save();
 
+    const previousStatus = c.paymentStatus ?? null;
     if (c.paymentStatus !== PaymentStatus.INITIATED) {
       c.paymentStatus = PaymentStatus.INITIATED;
       await c.save();
     }
+
+    this.audit(
+      c._id,
+      AuditAction.PAYMENT_INITIATED,
+      `Price calculated: ${q.display} for ${q.serviceLabel} (pricing: ${this.pricingBasis(q.serviceGroup)}). ` +
+        `Checkout opened, transaction ${transactionId}, case ${c.caseNumber ?? c._id}`,
+      {
+        by: payer?._id,
+        payer: true,
+        entityId: tx._id,
+        changedFields: {
+          'Agreement type selected': { old: null, new: this.serviceName(q.service) },
+          Price: { old: null, new: q.display },
+          ...(previousStatus !== PaymentStatus.INITIATED
+            ? { 'Payment status': { old: paymentLabel(previousStatus), new: paymentLabel(PaymentStatus.INITIATED) } }
+            : {}),
+        },
+      },
+    );
     return { url: session.url, sessionId: session.id, transactionId };
   }
 
@@ -513,7 +587,26 @@ export class PaymentsService {
     await tx.save();
 
     const payerId = String(tx.createdBy ?? tx.customerId ?? session.metadata?.userId ?? '') || null;
+    const before = { status: c.paymentStatus ?? null, agreementType: c.agreementType ?? null };
     await this.markCasePaid(c, `Payment confirmed by Stripe (${tx.transactionId})`, payerId);
+
+    this.audit(
+      c._id,
+      AuditAction.PAYMENT_SUCCEEDED,
+      `Payment successful: ${formatMoney(tx.amount, tx.currency)} paid by ${tx.customerName || tx.customerEmail || 'the applicant'}` +
+        ` (transaction ${tx.transactionId}, Stripe ref ${tx.providerReference})`,
+      {
+        by: payerId,
+        payer: true,
+        entityId: tx._id,
+        changedFields: {
+          'Payment status': { old: paymentLabel(before.status), new: paymentLabel(c.paymentStatus) },
+          ...(before.agreementType !== (c.agreementType ?? null)
+            ? { 'Agreement type': { old: this.serviceName(before.agreementType), new: this.serviceName(c.agreementType) } }
+            : {}),
+        },
+      },
+    );
 
     // EM-004: payment confirmation and receipt, to the payer.
     const paid = tx;
@@ -603,6 +696,22 @@ export class PaymentsService {
       occurredAt: now,
     });
 
+    this.audit(
+      c._id,
+      AuditAction.PAYMENT_FAILED,
+      `Payment failed: transaction ${failed.transactionId}` +
+        (failed.amount ? `, ${formatMoney(failed.amount, failed.currency)}` : '') +
+        `. Failure category: ${failed.failureCode || 'not given'}; reason: ${failed.failureReason}`,
+      {
+        by: parent?.createdBy ?? null,
+        payer: true,
+        entityId: failed._id,
+        ...(!this.isPaid(c) && c.paymentStatus !== PaymentStatus.FAILED
+          ? { changedFields: { 'Payment status': { old: paymentLabel(c.paymentStatus), new: paymentLabel(PaymentStatus.FAILED) } } }
+          : {}),
+      },
+    );
+
     if (!this.isPaid(c)) {
       await this.asSystem('Card payment failed', async () => {
         c.paymentStatus = PaymentStatus.FAILED;
@@ -672,6 +781,7 @@ export class PaymentsService {
     });
     if (!payment) return null;
     const list = await this.stripe().refunds.list({ payment_intent: paymentIntentId, limit: 100 });
+    const issued: PaymentTransactionDocument[] = [];
     for (const r of list.data as any[]) {
       const status =
         r.status === 'succeeded'
@@ -683,6 +793,7 @@ export class PaymentsService {
               : TransactionStatus.PENDING;
       const when = new Date((r.created || Date.now() / 1000) * 1000);
       const existing = await this.txModel.findOne({ providerRefundId: r.id });
+      const wasIssued = existing?.status === TransactionStatus.SUCCEEDED;
       const row = existing ?? new this.txModel({
         transactionId: await this.nextId('RFD'),
         type: TransactionType.REFUND,
@@ -712,11 +823,17 @@ export class PaymentsService {
       if (status === TransactionStatus.SUCCEEDED) row.refundedAt = row.refundedAt || when;
       row.occurredAt = row.refundedAt || when;
       await row.save();
+      if (status === TransactionStatus.SUCCEEDED && !wasIssued) issued.push(row);
     }
-    return this.applyRefundTotals(payment);
+    return this.applyRefundTotals(payment, issued);
   }
 
-  private async applyRefundTotals(payment: PaymentTransactionDocument) {
+  /**
+   * Totals the refunds on a payment and updates the payment and the case.
+   * `issued` are refunds that have just gone through, each recorded once in
+   * the case's audit trail.
+   */
+  private async applyRefundTotals(payment: PaymentTransactionDocument, issued: PaymentTransactionDocument[] = []) {
     const refunds = await this.txModel
       .find({ type: TransactionType.REFUND, originalPaymentId: payment._id, status: TransactionStatus.SUCCEEDED })
       .lean();
@@ -738,6 +855,35 @@ export class PaymentsService {
           : payment.status === TransactionStatus.PARTIALLY_REFUNDED
             ? PaymentStatus.PARTIALLY_REFUNDED
             : PaymentStatus.COMPLETED;
+      const justIssued = issued.reduce((s, r) => s + (r.amount || 0), 0);
+      issued.forEach((r, i) => {
+        // The totals and the case's status change go on the last one.
+        const last = i === issued.length - 1;
+        this.audit(
+          c._id,
+          AuditAction.REFUNDED,
+          `Refund issued: ${formatMoney(r.amount, r.currency)} (${r.refundType === 'FULL' ? 'full' : 'partial'}) ` +
+            `of payment ${payment.transactionId}. Reason: ${r.refundReason || 'not given'}. ` +
+            `Refund ${r.transactionId}${r.providerReference ? `, ref ${r.providerReference}` : ''}`,
+          {
+            by: r.createdBy ?? null,
+            entityId: r._id,
+            ...(last
+              ? {
+                  changedFields: {
+                    'Refunded total': {
+                      old: formatMoney(Math.max(0, total - justIssued), payment.currency),
+                      new: formatMoney(total, payment.currency),
+                    },
+                    ...(c.paymentStatus !== next
+                      ? { 'Payment status': { old: paymentLabel(c.paymentStatus), new: paymentLabel(next) } }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        );
+      });
       if (c.paymentStatus !== next) {
         await this.asSystem(
           `Refund recorded (${payment.transactionId})`,
@@ -772,7 +918,7 @@ export class PaymentsService {
     if (payment.provider === 'manual' || !payment.providerPaymentIntentId) {
       // Payment taken outside Stripe: record the refund made outside too.
       const now = new Date();
-      await this.txModel.create({
+      const row = await this.txModel.create({
         transactionId: await this.nextId('RFD'),
         type: TransactionType.REFUND,
         status: TransactionStatus.SUCCEEDED,
@@ -795,7 +941,7 @@ export class PaymentsService {
         occurredAt: now,
         createdBy: Types.ObjectId.isValid(by) ? by : null,
       });
-      return this.applyRefundTotals(payment);
+      return this.applyRefundTotals(payment, [row]);
     }
 
     const refund = await this.stripe().refunds.create({
@@ -844,6 +990,7 @@ export class PaymentsService {
       });
       // Recorded as the staff member who did it.
       RequestContext.set('statusReason', `Marked as paid by staff (${tx.transactionId})`);
+      const before = { status: c.paymentStatus ?? null, agreementType: c.agreementType ?? null };
       this.commitChosenService(c);
       c.paymentCompleted = true;
       c.paymentStatus = PaymentStatus.COMPLETED;
@@ -855,6 +1002,23 @@ export class PaymentsService {
       await c.save();
       await setAsideDuplicateDrafts(this.roleModels, c);
       await this.userModel.updateOne({ _id: c.owner }, { $set: { paymentDone: true } });
+
+      this.audit(
+        c._id,
+        AuditAction.PAYMENT_SUCCEEDED,
+        `Marked as paid by staff (payment taken outside Stripe): ${q.display} for ${this.serviceName(service)}, ` +
+          `transaction ${tx.transactionId} (pricing: ${this.pricingBasis(q.serviceGroup)})`,
+        {
+          by: actor?.id ?? actor?._id ?? null,
+          entityId: tx._id,
+          changedFields: {
+            'Payment status': { old: paymentLabel(before.status), new: paymentLabel(c.paymentStatus) },
+            ...(before.agreementType !== (c.agreementType ?? null)
+              ? { 'Agreement type': { old: this.serviceName(before.agreementType), new: this.serviceName(c.agreementType) } }
+              : {}),
+          },
+        },
+      );
     }
     return c;
   }

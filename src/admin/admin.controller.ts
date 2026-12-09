@@ -26,11 +26,15 @@ import { CreateLawyerDto } from './dto/create-lawyer.dto';
 import { CreateLawyerDocumentDto } from './dto/create-lawyer-document.dto';
 import { CreateEnquiryDto } from './dto/create-enquiry.dto';
 import { CreateCaseManagerDto } from './dto/create-case-manager.dto';
+import { SecurityEventService } from '../tracking/security-event.service';
 
 @UseGuards(JwtAuthGuard)
 @Controller('admin')
 export class AdminController {
-  constructor(private readonly adminService: AdminService) {}
+  constructor(
+    private readonly adminService: AdminService,
+    private readonly securityEvents: SecurityEventService,
+  ) {}
 
   private ensureUser(req: any) {
     const user = req.user;
@@ -301,7 +305,17 @@ export class AdminController {
   async updateLawyer(@Req() req, @Param('id') id: string, @Body() body: CreateLawyerDto) {
     const user = this.ensureUser(req);
     if (!this.isAdmin(user)) throw new BadRequestException('Admin only');
-    return this.adminService.updateLawyer(id, body);
+    const result = await this.adminService.updateLawyer(id, body);
+    if (body.password) {
+      // The rest of the edit is an account change; the password is recorded
+      // on its own, once, under Security & Access.
+      void this.securityEvents.passwordChanged(
+        { email: body.workEmail?.trim().toLowerCase() },
+        "Set a lawyer's password",
+        user,
+      );
+    }
+    return result;
   }
 
   @Post('lawyers/:id/photo')

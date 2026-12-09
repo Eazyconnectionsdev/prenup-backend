@@ -27,6 +27,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   STATUS_CHANGE: 'Status Change',
   DOCUMENT_ACCESS: 'Document Access',
   ACCOUNT_CHANGE: 'Account Change',
+  SECURITY: 'Security & Access',
 };
 
 const ASSIGNMENT_KIND_LABELS: Record<string, string> = {
@@ -96,7 +97,9 @@ export class SecurityReportsService {
         role: ROLE_LABEL(r.role),
         at: r.createdAt,
         ipAddress: r.ipAddress || '—',
-        result: r.result === 'SUCCESS' ? 'Successful' : 'Failed',
+        // Logged in / Logged out / Session expired / Login failed ...
+        event: r.activity || (r.result === 'SUCCESS' ? 'Logged in' : 'Login failed'),
+        result: r.result === 'SUCCESS' ? 'Successful' : r.result === 'EXPIRED' ? 'Expired' : 'Failed',
         failureReason: r.result === 'SUCCESS' ? null : r.reason || 'Unknown',
         userAgent: r.userAgent || null,
       })),

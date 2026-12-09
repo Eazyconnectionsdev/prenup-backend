@@ -126,6 +126,8 @@ export enum ActivityCategory {
   STATUS_CHANGE = 'STATUS_CHANGE',
   DOCUMENT_ACCESS = 'DOCUMENT_ACCESS',
   ACCOUNT_CHANGE = 'ACCOUNT_CHANGE',
+  // Password resets and changes: recorded here once, never as an account change.
+  SECURITY = 'SECURITY',
 }
 
 export type SecurityEventDocument = SecurityEvent & Document;

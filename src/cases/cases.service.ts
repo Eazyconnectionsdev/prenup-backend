@@ -133,6 +133,77 @@ export class CasesService {
       changedFields: entry.changedFields,
     });
   }
+  /**
+   * A partner's account history, written to the case trail when they first
+   * join the case: when they registered and, if done yet, when their email
+   * was verified. Both come before Partner 1 has a case, so this is the first
+   * place they can be recorded (the entries carry the real dates).
+   */
+  private async recordAccountHistory(
+    caseId: Types.ObjectId | string,
+    userId: Types.ObjectId | string,
+    side: 'Partner 1' | 'Partner 2',
+  ) {
+    try {
+      const u: any = await this.userModel
+        .findById(userId)
+        .select('firstName lastName email createdAt emailVerified emailVerifiedAt')
+        .lean();
+      if (!u) return;
+      const name = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.email;
+      const base = {
+        caseId,
+        userId,
+        module: AuditModuleName.AUTH,
+        entityType: 'User',
+        entityId: u._id,
+        stage: 'Account',
+      };
+      this.recordAudit({
+        ...base,
+        action: AuditAction.REGISTERED,
+        notes: `${side} registered: ${name} (${u.email})${u.createdAt ? ` on ${formatEmailDate(u.createdAt)}` : ''}`,
+      });
+      if (u.emailVerified) {
+        this.recordAudit({
+          ...base,
+          action: AuditAction.EMAIL_VERIFIED,
+          notes: `${side} email verified: ${u.email}${u.emailVerifiedAt ? ` on ${formatEmailDate(u.emailVerifiedAt)}` : ''}`,
+        });
+      }
+    } catch {
+      // Only history; never stops the case being created or joined.
+    }
+  }
+
+  /**
+   * A client verified their email after joining a case (an invited partner
+   * who changed the address): recorded on that case's trail.
+   */
+  async recordEmailVerified(userId: string) {
+    try {
+      const u: any = await this.userModel.findById(userId).select('email inviteCaseId').lean();
+      if (!u?.inviteCaseId) return;
+      const c: any = await this.caseModel.findById(u.inviteCaseId).select('owner invitedUser').lean();
+      if (!c) return;
+      const side =
+        String(c.owner) === String(userId) ? 'Partner 1' : String(c.invitedUser) === String(userId) ? 'Partner 2' : null;
+      if (!side) return;
+      this.recordAudit({
+        caseId: c._id,
+        userId,
+        action: AuditAction.EMAIL_VERIFIED,
+        module: AuditModuleName.AUTH,
+        entityType: 'User',
+        entityId: u._id,
+        stage: 'Account',
+        notes: `${side} email verified: ${u.email}`,
+      });
+    } catch {
+      // Only history.
+    }
+  }
+
   private isPrivilegedRole(role?: string): boolean {
     return role === 'superadmin' || role === 'admin' || role === 'case_manager';
   }
@@ -395,6 +466,7 @@ export class CasesService {
 
     try {
       const created = await this.create(userId, title, id);
+      await this.recordAccountHistory(created._id, userId, 'Partner 1');
       this.recordAudit({
         caseId: created._id,
         userId,
@@ -764,6 +836,7 @@ export class CasesService {
       ownCaseIds: own.map((o) => o._id),
       exceptCaseId: c._id,
     });
+    await this.recordAccountHistory(c._id, userId, 'Partner 2');
     await this.audit(c._id, userId, 'PARTNER_LINKED', 'Existing account linked as partner', {
       newValue: { partnerId: user._id },
     });
@@ -1008,10 +1081,11 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       paidBy: new Types.ObjectId(userId),
     } as any;
 
-    // The payer is Partner 1 from now on (case-roles.ts).
-    let swapped = false;
+    // The payer is Partner 1 from now on (case-roles.ts). The audit trail
+    // records who that is (and any swap) from the case save itself
+    // (MAIN_APPLICANT_DESIGNATED, case-tracking.plugin.ts).
     try {
-      ({ swapped } = await establishCaseRoles(roleModels, c, String(userId)));
+      await establishCaseRoles(roleModels, c, String(userId));
       await c.save();
     } catch (err) {
       await releasePaymentClaim(roleModels, String(c._id));
@@ -1019,19 +1093,14 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     }
     await releasePaymentClaim(roleModels, String(c._id));
     const setAside = await setAsideDuplicateDrafts(roleModels, c);
-    if (swapped || setAside) {
+    if (setAside) {
       this.recordAudit({
         caseId: c._id,
         userId,
         action: AuditAction.UPDATED,
         module: AuditModuleName.PAYMENT,
         stage: 'Registration and payment',
-        notes: [
-          swapped ? 'The invited partner paid, so they are Partner 1 on this case' : '',
-          setAside ? `${setAside} duplicate unpaid draft(s) for this couple set aside` : '',
-        ]
-          .filter(Boolean)
-          .join('; '),
+        notes: `${setAside} duplicate unpaid draft(s) for this couple set aside`,
       });
     }
 
@@ -1261,6 +1330,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       throw new BadRequestException('This case already has a partner');
     }
 
+    await this.recordAccountHistory(saved._id, userId, 'Partner 2');
     this.recordAudit({
       caseId: saved._id,
       userId,
@@ -2139,18 +2209,14 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
   // The handshake closing is a stage of its own: the couple's sections lock
   // and the case passes to a case manager.
   if (movedToCaseManager) {
+    // The stage move itself (to Couple Submitted) is recorded separately, with
+    // its previous and new values, by the case history hook.
     this.recordAudit({
       caseId: c._id,
       userId: actorId,
-      action: AuditAction.STATUS_CHANGED,
+      action: AuditAction.APPROVED,
       stage: 'Mutual approval',
-      notes: 'Both partners confirmed; case sent to a case manager',
-      changedFields: {
-        workflowStatus: {
-          old: CaseWorkflowStatus.DRAFT,
-          new: CaseWorkflowStatus.COUPLE_SUBMITTED,
-        },
-      },
+      notes: 'Mutual agreement confirmed by both partners; case sent to a case manager',
     });
   }
 
@@ -3211,19 +3277,9 @@ async rejectCaseByUser(
 
     if (!managerId || managerId === 'unassign') {
       (c as any).assignedCaseManager = null;
+      // Recorded in the audit trail, previous and new manager by name, by the
+      // case history hook.
       await c.save();
-      this.recordAudit({
-        caseId: c._id,
-        userId: actorId,
-        action: AuditAction.UPDATED,
-        module: AuditModuleName.CASE_MANAGER,
-        stage: 'Case manager assignment',
-        userRole: actorRole,
-        notes: 'Case manager unassigned',
-        changedFields: {
-          assignedCaseManager: { old: previousManager, new: null },
-        },
-      });
       return c;
     }
 
@@ -3243,18 +3299,8 @@ async rejectCaseByUser(
     // reassignment, and when the couple have not approved a version yet.
     await this.agreementService.ensureCmStageInitialized(caseId, actorId);
 
-    this.recordAudit({
-      caseId: c._id,
-      userId: actorId,
-      action: AuditAction.UPDATED,
-      module: AuditModuleName.CASE_MANAGER,
-      stage: 'Case manager assignment',
-      userRole: actorRole,
-      notes: 'Case manager assigned',
-      changedFields: {
-        assignedCaseManager: { old: previousManager, new: managerId },
-      },
-    });
+    // The (re)assignment is in the audit trail already: the case history
+    // hook records it, previous and new manager by name.
 
     const populated = await this.caseModel
       .findById(c._id)
@@ -3302,19 +3348,8 @@ async rejectCaseByUser(
     if (!['CM', 'PAID', 'LAWYER'].includes(normalized))
       throw new BadRequestException('Invalid status');
 
-    // Each branch below saves and returns on its own, so the move is recorded
-    // here, once, as soon as it is known to be a valid one.
-    this.recordAudit({
-      caseId: c._id,
-      userId: actorId,
-      action: AuditAction.STATUS_CHANGED,
-      module: AuditModuleName.CASE_MANAGER,
-      stage: 'Workflow status',
-      notes: `Case moved to ${normalized}`,
-      changedFields: {
-        workflowStatus: { old: c.workflowStatus ?? null, new: normalized },
-      },
-    });
+    // The move is recorded in the audit trail by the case history hook when
+    // the case is saved, with the real previous and new stage.
     if (normalized === 'CM') {
       c.workflowStatus = CaseWorkflowStatus.COUPLE_SUBMITTED;
       if (!c.assignedCaseManager)

@@ -8,6 +8,7 @@ import {
 
 import { InjectModel } from '@nestjs/mongoose';
 import { AuditLogService } from '../../common/audit-log/audit-log.service';
+import { AuditAction, AuditModule } from '../../common/audit-log/enum/audit-action.enum';
 import { assignedLawyerFilter } from '../case-access.util';
 import { sideFor, toAssignmentRow } from './lawyer-assignment';
 import mongoose from 'mongoose';
@@ -189,6 +190,78 @@ export class LawyerService {
       Model<CaseChangeSet>,
 
   ) { }
+
+  // =====================================================
+  // CASE AUDIT TRAIL
+  // =====================================================
+
+  /**
+   * A lawyer-stage event in the case's audit trail (the Audit Log tab). The
+   * timeline and case_audit_logs records written alongside are unchanged.
+   * Never fails the action it records.
+   */
+  private async auditLawyerEvent(
+    c: any,
+    userId: string,
+    action: AuditAction,
+    notes: string,
+    opts: {
+      stage?: string;
+      entityType?: string;
+      entityId?: any;
+      changedFields?: Record<string, { old: any; new: any }>;
+    } = {},
+  ) {
+    if (!c?._id) return;
+    await this.auditLogService.log({
+      module: AuditModule.LAWYER,
+      entityType: opts.entityType ?? 'Case',
+      entityId: opts.entityId ?? c._id,
+      caseId: c._id,
+      action,
+      userId,
+      stage: opts.stage ?? 'Lawyer review',
+      notes,
+      changedFields: opts.changedFields,
+    });
+  }
+
+  /** "Jane Doe (Partner 1), lawyer John Smith" for one side of a case. */
+  private async sideLabel(c: any, side: 'P1' | 'P2'): Promise<string> {
+    try {
+      const userId = side === 'P1' ? c.owner : c.invitedUser;
+      const lawyerId = side === 'P1' ? c.assignedLawyerP1 : c.assignedLawyerP2;
+      const [u, l]: any[] = await Promise.all([
+        userId ? this.userModel.findById(userId).select('firstName lastName email').lean() : null,
+        lawyerId ? this.lawyerModel.findById(lawyerId).select('name firstName lastName').lean() : null,
+      ]);
+      const person =
+        (u && ([u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.email)) ||
+        (side === 'P2' && c.invitedEmail) ||
+        null;
+      const lawyer = l && (l.name || [l.firstName, l.lastName].filter(Boolean).join(' ').trim());
+      const partner = side === 'P1' ? 'Partner 1' : 'Partner 2';
+      return `${person ? `${person} (${partner})` : partner}${lawyer ? `, lawyer ${lawyer}` : ''}`;
+    } catch {
+      return side === 'P1' ? 'Partner 1' : 'Partner 2';
+    }
+  }
+
+  /** The agreement version the lawyers are working on, e.g. "V3.2". */
+  private async currentAgreementVersion(caseId: any): Promise<string | null> {
+    try {
+      const model = this.caseModel.db.models['AgreementVersion'];
+      if (!model) return null;
+      const v: any = await model
+        .findOne({ caseId: new Types.ObjectId(String(caseId)) })
+        .sort({ majorVersion: -1, minorVersion: -1 })
+        .select('majorVersion minorVersion')
+        .lean();
+      return v ? `V${v.majorVersion}.${v.minorVersion}` : null;
+    } catch {
+      return null;
+    }
+  }
 
   // =====================================================
   // HELPERS
@@ -1492,13 +1565,17 @@ export class LawyerService {
 
     const now = new Date();
     const mine = sides && sides.length ? sides : ['P1', 'P2'];
+    // The sides this call completes now, for the audit trail.
+    const completed: ('P1' | 'P2')[] = [];
     if (mine.includes('P1') && !caseDoc.p1LawyerApproved) {
       caseDoc.p1LawyerApproved = true;
       caseDoc.p1LawyerApprovedAt = now;
+      completed.push('P1');
     }
     if (mine.includes('P2') && !caseDoc.p2LawyerApproved) {
       caseDoc.p2LawyerApproved = true;
       caseDoc.p2LawyerApprovedAt = now;
+      completed.push('P2');
     }
 
     if (caseDoc.p1LawyerApproved && caseDoc.p2LawyerApproved) {
@@ -1523,6 +1600,22 @@ export class LawyerService {
       userId,
       'LAWYER_REVIEW_COMPLETED',
     );
+
+    if (completed.length) {
+      const [who, version] = await Promise.all([
+        Promise.all(completed.map((s) => this.sideLabel(caseDoc, s))),
+        this.currentAgreementVersion(caseDoc._id),
+      ]);
+      const both = caseDoc.p1LawyerApproved && caseDoc.p2LawyerApproved;
+      await this.auditLawyerEvent(
+        caseDoc,
+        userId,
+        AuditAction.LAWYER_REVIEW_COMPLETED,
+        `Lawyer review completed for ${who.join(' and ')}` +
+          (version ? ` on agreement ${version}` : '') +
+          (both ? '. Both lawyers have now completed their review' : '. Waiting for the other lawyer'),
+      );
+    }
 
     return caseDoc;
   }
@@ -1556,6 +1649,14 @@ export class LawyerService {
       'ILA_REQUESTED',
     );
 
+    await this.auditLawyerEvent(
+      caseDoc,
+      userId,
+      AuditAction.ILA_REQUESTED,
+      'Independent legal advice (ILA) requested from both partners',
+      { stage: 'Independent legal advice' },
+    );
+
     return caseDoc;
   }
 
@@ -1578,6 +1679,7 @@ export class LawyerService {
       );
     }
 
+    const wasConfirmed = Boolean(c.p1ILACompleted);
     c.p1ILACompleted =
       true;
 
@@ -1594,6 +1696,20 @@ export class LawyerService {
       caseId,
       userId,
       'P1_ILA_COMPLETED',
+    );
+
+    await this.auditLawyerEvent(
+      c,
+      userId,
+      AuditAction.ILA_COMPLETED,
+      `Independent legal advice confirmed for ${await this.sideLabel(c, 'P1')}. ` +
+        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+      {
+        stage: 'Independent legal advice',
+        changedFields: {
+          'Partner 1 ILA': { old: wasConfirmed ? 'Confirmed' : 'Not confirmed', new: 'Confirmed' },
+        },
+      },
     );
 
     return c;
@@ -1618,6 +1734,7 @@ export class LawyerService {
       );
     }
 
+    const wasConfirmed = Boolean(c.p2ILACompleted);
     c.p2ILACompleted =
       true;
 
@@ -1634,6 +1751,20 @@ export class LawyerService {
       caseId,
       userId,
       'P2_ILA_COMPLETED',
+    );
+
+    await this.auditLawyerEvent(
+      c,
+      userId,
+      AuditAction.ILA_COMPLETED,
+      `Independent legal advice confirmed for ${await this.sideLabel(c, 'P2')}. ` +
+        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+      {
+        stage: 'Independent legal advice',
+        changedFields: {
+          'Partner 2 ILA': { old: wasConfirmed ? 'Confirmed' : 'Not confirmed', new: 'Confirmed' },
+        },
+      },
     );
 
     return c;
@@ -1689,6 +1820,7 @@ export class LawyerService {
       );
     }
 
+    const wasDual = Boolean(c.dualLawyerSignoffCompleted);
     c.p1LawyerSigned =
       true;
 
@@ -1715,6 +1847,26 @@ export class LawyerService {
       'P1_LAWYER_SIGNOFF',
     );
 
+    {
+      const [who, version] = await Promise.all([
+        this.sideLabel(c, 'P1'),
+        this.currentAgreementVersion(c._id),
+      ]);
+      await this.auditLawyerEvent(
+        c,
+        userId,
+        AuditAction.LAWYER_SIGNED_OFF,
+        `Final approval given by the lawyer for ${who} on agreement ${version ?? '(no version on file)'}` +
+          (c.dualLawyerSignoffCompleted && !wasDual ? '. Both lawyers have now signed off' : ''),
+        {
+          stage: 'Lawyer sign-off',
+          changedFields: {
+            'Partner 1 lawyer sign-off': { old: 'Not signed', new: `Signed (${version ?? 'version unknown'})` },
+          },
+        },
+      );
+    }
+
     return c;
   }
 
@@ -1736,6 +1888,7 @@ export class LawyerService {
       );
     }
 
+    const wasDual = Boolean(c.dualLawyerSignoffCompleted);
     c.p2LawyerSigned =
       true;
 
@@ -1764,6 +1917,26 @@ export class LawyerService {
       'DUAL_LAWYER_SIGNOFF_COMPLETE',
     );
 
+    {
+      const [who, version] = await Promise.all([
+        this.sideLabel(c, 'P2'),
+        this.currentAgreementVersion(c._id),
+      ]);
+      await this.auditLawyerEvent(
+        c,
+        userId,
+        AuditAction.LAWYER_SIGNED_OFF,
+        `Final approval given by the lawyer for ${who} on agreement ${version ?? '(no version on file)'}` +
+          (c.dualLawyerSignoffCompleted && !wasDual ? '. Both lawyers have now signed off' : ''),
+        {
+          stage: 'Lawyer sign-off',
+          changedFields: {
+            'Partner 2 lawyer sign-off': { old: 'Not signed', new: `Signed (${version ?? 'version unknown'})` },
+          },
+        },
+      );
+    }
+
     return c;
   }
 
@@ -1786,6 +1959,7 @@ export class LawyerService {
       );
     }
 
+    const wasConfirmed = Boolean(c.finalP1Confirmed);
     c.finalP1Confirmed =
       true;
 
@@ -1793,6 +1967,20 @@ export class LawyerService {
       new Date();
 
     await c.save();
+
+    await this.auditLawyerEvent(
+      c,
+      userId,
+      AuditAction.FINAL_CONFIRMATION,
+      `Final acknowledgement recorded for ${await this.sideLabel(c, 'P1')}. ` +
+        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+      {
+        stage: 'Final client confirmation',
+        changedFields: {
+          'Partner 1 final acknowledgement': { old: wasConfirmed ? 'Confirmed' : 'Not confirmed', new: 'Confirmed' },
+        },
+      },
+    );
 
     return c;
   }
@@ -1816,6 +2004,7 @@ export class LawyerService {
       );
     }
 
+    const wasConfirmed = Boolean(c.finalP2Confirmed);
     c.finalP2Confirmed =
       true;
 
@@ -1823,6 +2012,20 @@ export class LawyerService {
       new Date();
 
     await c.save();
+
+    await this.auditLawyerEvent(
+      c,
+      userId,
+      AuditAction.FINAL_CONFIRMATION,
+      `Final acknowledgement recorded for ${await this.sideLabel(c, 'P2')}. ` +
+        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+      {
+        stage: 'Final client confirmation',
+        changedFields: {
+          'Partner 2 final acknowledgement': { old: wasConfirmed ? 'Confirmed' : 'Not confirmed', new: 'Confirmed' },
+        },
+      },
+    );
 
     return c;
   }
@@ -1909,6 +2112,15 @@ export class LawyerService {
       'CASE_COMPLETED',
     );
 
+    const finalVersion = await this.currentAgreementVersion(c._id);
+    await this.auditLawyerEvent(
+      c,
+      userId,
+      AuditAction.CASE_COMPLETED,
+      `Case completed and closed${finalVersion ? ` on agreement ${finalVersion}` : ''}; ready for archive`,
+      { stage: 'Completed' },
+    );
+
     return c;
   }
 
@@ -1963,6 +2175,15 @@ export class LawyerService {
       'DOCUMENT_UPLOADED',
     );
 
+    await this.auditLawyerEvent(
+      { _id: new Types.ObjectId(caseId) },
+      userId,
+      AuditAction.DOCUMENT_UPLOADED,
+      `Supporting document uploaded: ${file.originalname || file.filename} ` +
+        `(${file.mimetype || 'unknown type'}, attachment ${String(document._id)})`,
+      { stage: 'Documents', entityType: 'CaseDocument', entityId: document._id },
+    );
+
     return document;
   }
 
@@ -1989,7 +2210,7 @@ export class LawyerService {
     documentId: string,
     userId: string,
   ) {
-    await this.documentModel
+    const removed: any = await this.documentModel
       .findByIdAndDelete(
         documentId,
       );
@@ -1999,6 +2220,21 @@ export class LawyerService {
       userId,
       'DOCUMENT_DELETED',
     );
+
+    if (removed) {
+      await this.auditLawyerEvent(
+        { _id: new Types.ObjectId(caseId) },
+        userId,
+        AuditAction.DELETED,
+        `Supporting document removed: ${removed.originalName || removed.fileName || 'document'} (attachment ${documentId})`,
+        {
+          stage: 'Documents',
+          entityType: 'CaseDocument',
+          entityId: removed._id,
+          changedFields: { 'Supporting document': { old: removed.originalName || removed.fileName || documentId, new: 'Removed' } },
+        },
+      );
+    }
 
     return {
       success: true,
@@ -2037,6 +2273,14 @@ export class LawyerService {
       caseId,
       userId,
       'NOTE_ADDED',
+    );
+
+    await this.auditLawyerEvent(
+      { _id: new Types.ObjectId(caseId) },
+      userId,
+      AuditAction.NOTE_CREATED,
+      `Lawyer note added${dto.category ? ` (${dto.category})` : ''}`,
+      { stage: 'Notes', entityType: 'LawyerNote', entityId: note._id },
     );
 
     return note;
@@ -2081,6 +2325,14 @@ export class LawyerService {
       caseId,
       userId,
       'NOTE_DELETED',
+    );
+
+    await this.auditLawyerEvent(
+      { _id: new Types.ObjectId(caseId) },
+      userId,
+      AuditAction.DELETED,
+      'Lawyer note deleted',
+      { stage: 'Notes', entityType: 'LawyerNote', entityId: noteId },
     );
 
     return {
