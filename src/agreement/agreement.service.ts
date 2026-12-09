@@ -33,6 +33,7 @@ import { renderHtmlToPdf } from './pdf-renderer';
 
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AUDIT_EVENT } from '../common/audit-log/events/audit.event';
+import { RequestContext } from '../common/request-context';
 import {
   AuditAction,
   AuditModule as AuditModuleEnum,
@@ -202,6 +203,7 @@ export class AgreementService {
       entityId: versionDoc._id,
       caseId: c._id,
       action: AuditAction.DOCUMENT_GENERATED,
+      changedFields: await this.versionChange(versionDoc),
       userId: actorObjId,
       userRole: roleMeta.checkedInByRole,
       notes: `Version ${AgreementStage.USER}.${nextMinor} created`,
@@ -225,7 +227,12 @@ export class AgreementService {
     actorId: string,
   ): Promise<VersionResult> {
 
-    const { c, actorObjId, role } = await this.validateCaseAndActor(caseId, actorId, ['CASE_MANAGER']);
+    // Admins too: the admin case page has the same "Submit Changes & Create
+    // Document" as the case manager's, and an admin may act on any case.
+    const { c, actorObjId, role } = await this.validateCaseAndActor(caseId, actorId, [
+      'CASE_MANAGER',
+      'ADMIN',
+    ]);
 
     // The case manager drafts only while the case is with them for review
     // (after the couple have handed it over, before approval).
@@ -263,7 +270,8 @@ export class AgreementService {
         fileSizeBytes: buffer.length,
         checksum,
         checkedInBy: actorObjId,
-        checkedInByRole: 'Case Manager',
+        // The CM-stage version, whoever made it; but say who did.
+        checkedInByRole: role === 'ADMIN' ? 'Admin' : 'Case Manager',
         roleTag: 'CM',
         versionLabel: 'Case Manager Version',
         isCurrent: true,
@@ -280,8 +288,10 @@ export class AgreementService {
       caseId: c._id,
 
       action: AuditAction.DOCUMENT_GENERATED,
+
+      changedFields: await this.versionChange(versionDoc),
       userId: actorObjId,
-      userRole: 'CM',
+      userRole: role === 'ADMIN' ? 'ADMIN' : 'CM',
       notes: `Version ${AgreementStage.CM}.${nextMinor} created`,
     });
 
@@ -396,7 +406,8 @@ export class AgreementService {
       entityType: 'AgreementVersion',
       entityId: versionDoc._id,
       caseId: c._id,
-      action: AuditAction.STATUS_CHANGED,
+      action: AuditAction.VERSION_CREATED,
+      changedFields: await this.versionChange(versionDoc),
       userId: actorObjId,
       notes: `CM stage initialized — baseline version ${AgreementStage.CM}.0 created`,
     });
@@ -514,7 +525,8 @@ export class AgreementService {
 
       entityId: versionDoc._id,
       caseId: c._id,
-      action: AuditAction.STATUS_CHANGED,
+      action: AuditAction.VERSION_CREATED,
+      changedFields: await this.versionChange(versionDoc),
       userId: actorObjId,
       notes: 'Lawyer stage initialized — baseline version 3.0 created',
     });
@@ -596,6 +608,28 @@ export class AgreementService {
       userId: actorObjId,
       userRole: lawyerRole,
       notes: `Checked out v${latestVersion.majorVersion}.${latestVersion.minorVersion}`,
+    });
+
+    // Checking out is the start of the lawyer's review, and hands them the file.
+    this.eventEmitter.emit(AUDIT_EVENT, {
+      module: AuditModuleEnum.AGREEMENT,
+      entityType: 'AgreementVersion',
+      entityId: latestVersion._id,
+      caseId: c._id,
+      action: AuditAction.LAWYER_REVIEW_STARTED,
+      userId: actorObjId,
+      userRole: lawyerRole,
+      notes: `Lawyer review started on v${latestVersion.majorVersion}.${latestVersion.minorVersion}`,
+    });
+    this.eventEmitter.emit(AUDIT_EVENT, {
+      module: AuditModuleEnum.AGREEMENT,
+      entityType: 'AgreementVersion',
+      entityId: latestVersion._id,
+      caseId: c._id,
+      action: AuditAction.DOWNLOADED,
+      userId: actorObjId,
+      userRole: lawyerRole,
+      notes: `Downloaded v${latestVersion.majorVersion}.${latestVersion.minorVersion} for review`,
     });
 
     return {
@@ -680,10 +714,25 @@ export class AgreementService {
       entityId: versionDoc._id,
       caseId: c._id,
       action: AuditAction.CHECKED_IN,
+      changedFields: await this.versionChange(versionDoc),
       userId: actorObjId,
       userRole: lawyerRole,
       notes: `Checked in v${AgreementStage.LAWYER}.${nextMinor}`,
     });
+
+    // A check-in that carries amendments is the lawyer proposing them.
+    if (Array.isArray(amendmentSummary) && amendmentSummary.length > 0) {
+      this.eventEmitter.emit(AUDIT_EVENT, {
+        module: AuditModuleEnum.AGREEMENT,
+        entityType: 'AgreementVersion',
+        entityId: versionDoc._id,
+        caseId: c._id,
+        action: AuditAction.AMENDMENT_PROPOSED,
+        userId: actorObjId,
+        userRole: lawyerRole,
+        notes: `Proposed ${amendmentSummary.length} amendment(s) in v${AgreementStage.LAWYER}.${nextMinor}`,
+      });
+    }
 
     return {
       success: true,
@@ -767,6 +816,18 @@ export class AgreementService {
 
       .populate('previousVersionId', 'majorVersion minorVersion')
       .lean();
+
+    if (version) {
+      this.eventEmitter.emit(AUDIT_EVENT, {
+        module: AuditModuleEnum.AGREEMENT,
+        entityType: 'AgreementVersion',
+        entityId: version._id,
+        caseId: new Types.ObjectId(caseId),
+        action: AuditAction.DOCUMENT_VIEWED,
+        userId: RequestContext.get()?.user?.id ?? null,
+        notes: `Viewed v${version.majorVersion}.${version.minorVersion}`,
+      });
+    }
 
     if (!version) {
       throw new NotFoundException('Version not found for this case');
@@ -859,6 +920,16 @@ export class AgreementService {
       throw new NotFoundException('One or both versions not found for this case');
     }
 
+    this.eventEmitter.emit(AUDIT_EVENT, {
+      module: AuditModuleEnum.AGREEMENT,
+      entityType: 'AgreementVersion',
+      entityId: versionA._id,
+      caseId: c._id,
+      action: AuditAction.AGREEMENT_COMPARED,
+      userId: actorId,
+      notes: `Compared v${versionA.majorVersion}.${versionA.minorVersion} with v${versionB.majorVersion}.${versionB.minorVersion}`,
+    });
+
     const isAOlder =
       versionA.majorVersion !== versionB.majorVersion
         ? versionA.majorVersion < versionB.majorVersion
@@ -885,6 +956,24 @@ export class AgreementService {
   // that read the same latest version both try to write the same number and
   // the loser used to come back as a 500 -- which is what a double-fired
   // "generate" after approval looked like. Recompute and retry instead.
+  /**
+   * The audit trail's "what changed" for a version just created: the case's
+   * current version before and after, e.g. V1.2 -> V2.0.
+   */
+  private async versionChange(versionDoc: any): Promise<Record<string, { old: any; new: any }>> {
+    const label = (v: any) => (v ? `V${v.majorVersion}.${v.minorVersion}` : 'None');
+    let previous: any = null;
+    if (versionDoc?.previousVersionId) {
+      previous = await this.documentVersion
+        .findById(versionDoc.previousVersionId)
+        .select('majorVersion minorVersion')
+        .lean()
+        .exec()
+        .catch(() => null);
+    }
+    return { 'Current version': { old: label(previous), new: label(versionDoc) } };
+  }
+
   private async createVersionWithRetry(
     caseObjId: Types.ObjectId,
     majorVersion: AgreementStage,

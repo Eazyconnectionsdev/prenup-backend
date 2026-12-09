@@ -74,6 +74,10 @@ export class User {
   @Prop({ type: Boolean, default: false })
   emailVerified?: boolean;
 
+  // When the address was verified (OTP), for the case audit trail.
+  @Prop({ type: Date, default: null })
+  emailVerifiedAt?: Date | null;
+
   @Prop({ type: String, default: null, select: false })
   emailVerificationOtp?: string | null;
 

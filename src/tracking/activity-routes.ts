@@ -19,6 +19,7 @@ export function caseIdFromPath(path: string): string | null {
     p.match(new RegExp(`^/case-manager/${OID}`)) ||
     p.match(new RegExp(`^/lawyer/${OID}`)) ||
     p.match(new RegExp(`^/admin/cases/${OID}`)) ||
+    p.match(new RegExp(`^/audit-logs/case/${OID}`)) ||
     p.match(new RegExp(`^/agreement/${OID}`));
   return m ? m[1] : null;
 }
@@ -71,6 +72,10 @@ export function describeSensitive(
   const caseRoot = new RegExp(`^/(cases|case-manager|lawyer|admin/cases)/${OID}$`);
 
   if (method === 'GET') {
+    // A case's audit trail (admin, case manager and lawyer routes).
+    if (/^\/audit-logs\//.test(p) || /\/audit-log$/.test(p)) {
+      return { infoTypes: ['Audit Trail'], action: 'Viewed' };
+    }
     if (caseRoot.test(p)) return { infoTypes: ['Personal', 'Financial'], action: 'Viewed' };
     const section = p.match(new RegExp(`^/cases/${OID}/section/([^/]+)$`));
     if (section) {
@@ -110,6 +115,10 @@ const C = ActivityCategory;
 const ID = '[0-9a-fA-F]{24}';
 
 const RULES: Rule[] = [
+  // A password change is a Security & Access event, recorded once; without
+  // this rule it fell through to a generic "account change".
+  { m: 'POST', r: /^\/lawyer\/me\/password$/, label: 'Changed own password', cat: C.SECURITY },
+  { m: 'PATCH', r: new RegExp(`^/admin/users/${ID}/deactivate$`), label: 'Locked (deactivated) a user account', cat: C.SECURITY },
   { m: 'POST', r: new RegExp(`^/cases/${ID}/assign-case-manager$`), label: 'Assigned case manager', cat: C.ASSIGNMENT },
   { m: 'POST', r: new RegExp(`^/case-manager/${ID}/assign-lawyers$`), label: 'Assigned lawyers', cat: C.ASSIGNMENT },
   { m: 'POST', r: new RegExp(`^/case-manager/${ID}/approve$`), label: 'Approved case', cat: C.STATUS_CHANGE },

@@ -15,6 +15,7 @@ import {
   userDisplayName,
 } from '../common/request-context';
 import { describeActivity } from './activity-routes';
+import { AuditAction, AuditModule } from '../common/audit-log/enum/audit-action.enum';
 import { paymentLabel, workflowLabel } from './labels';
 
 const logger = new Logger('CaseTracking');
@@ -179,6 +180,115 @@ async function record(db: Connection, caseDoc: any, prev: Snapshot, next: Snapsh
   } catch (err) {
     logger.error(`Could not record case history for ${caseId}`, err instanceof Error ? err.stack : String(err));
   }
+
+  // The same moves in the case's own audit trail (the Audit Log tab): every
+  // workflow stage change and every case manager (re)assignment, with the
+  // previous and new values by name. Solicitor and payment changes are
+  // recorded there by the code that makes them.
+  const auditRows = auditRowsFor(caseId, changes, statusRows, assignmentRows, actor, ctx);
+  if (auditRows.length) {
+    try {
+      await db.model('AuditLog').insertMany(auditRows);
+    } catch (err) {
+      logger.error(`Could not add case history to the audit log for ${caseId}`, err instanceof Error ? err.stack : String(err));
+    }
+  }
+}
+
+function auditRowsFor(
+  caseId: string,
+  changes: TrackedChange[],
+  statusRows: any[],
+  assignmentRows: any[],
+  actor: ReturnType<typeof currentActor>,
+  ctx: ReturnType<typeof RequestContext.get>,
+): any[] {
+  const base = {
+    entityType: 'Case',
+    entityId: oid(caseId),
+    caseId: oid(caseId),
+    userId: oid(actor.actorId),
+    // The account role, as the rest of the trail stores it; System otherwise.
+    userRole: actor.actorId ? (ctx?.user?.role ?? actor.actorRole) : 'System',
+    ipAddress: actor.ip ?? null,
+    userAgent: ctx?.userAgent ?? null,
+  };
+  const why = (text: string | null | undefined) => (text ? ` — ${text}` : '');
+  const rows: any[] = [];
+  for (const ch of changes) {
+    if (ch.kind === 'STATUS') {
+      const from = ch.fromLabel || 'None';
+      const to = ch.toLabel || 'None';
+      const comment = statusRows.find((r) => r.field === 'workflowStatus')?.comments;
+      rows.push({
+        ...base,
+        module: AuditModule.CASE,
+        action: AuditAction.STATUS_CHANGED,
+        stage: to,
+        changedFields: { 'Workflow stage': { old: from, new: to } },
+        notes: `Case moved from ${from} to ${to}${why(comment)}`,
+      });
+    } else if (ch.kind === 'ASSIGNMENT' && ch.field === 'CASE_MANAGER') {
+      const reason = assignmentRows.find((r) => r.kind === 'CASE_MANAGER')?.reason;
+      rows.push({
+        ...base,
+        module: AuditModule.CASE_MANAGER,
+        action: AuditAction.CASE_MANAGER_ASSIGNED,
+        stage: 'Case manager assignment',
+        changedFields: { 'Case manager': { old: ch.fromLabel, new: ch.toLabel } },
+        notes: ch.to
+          ? `Case manager ${ch.from ? 'reassigned' : 'assigned'}: ${ch.toLabel}${why(reason)}`
+          : `Case manager unassigned (was ${ch.fromLabel})`,
+      });
+    }
+  }
+  return rows;
+}
+
+/**
+ * The audit entry for the Main Applicant (Partner 1) being fixed: the payer,
+ * or the provisional owner when staff mark the case paid. When the invited
+ * partner paid, the two swapped places and the former owner is shown as the
+ * previous value.
+ */
+async function recordMainApplicant(db: Connection, caseDoc: any, swapped: boolean) {
+  const caseId = idOf(caseDoc._id);
+  try {
+    const actor = currentActor();
+    const ctx = RequestContext.get();
+    const [p1, formerOwner] = await Promise.all([
+      nameFor(db, 'CASE_MANAGER', idOf(caseDoc.owner)),
+      swapped ? nameFor(db, 'CASE_MANAGER', idOf(caseDoc.invitedUser)) : Promise.resolve(null),
+    ]);
+    const name = p1 || 'Partner 1';
+    const how =
+      caseDoc.rolesEstablishedBy === 'payment'
+        ? 'they paid for the case'
+        : 'staff marked the case as paid, so the applicant who started it stays Partner 1';
+    await db.model('AuditLog').create({
+      module: AuditModule.CASE,
+      entityType: 'Case',
+      entityId: oid(caseId),
+      caseId: oid(caseId),
+      action: AuditAction.MAIN_APPLICANT_DESIGNATED,
+      userId: oid(actor.actorId),
+      userRole: actor.actorId ? (ctx?.user?.role ?? actor.actorRole) : 'System',
+      stage: 'Registration and payment',
+      changedFields: {
+        'Main Applicant (Partner 1)': {
+          old: swapped ? `${formerOwner || 'Invited partner'} (provisional)` : 'Not designated',
+          new: name,
+        },
+      },
+      notes:
+        `${name} designated as the Main Applicant (Partner 1): ${how}` +
+        (swapped ? `. The invited partner paid, so ${formerOwner || 'the applicant who started the case'} is now Partner 2` : ''),
+      ipAddress: actor.ip ?? null,
+      userAgent: ctx?.userAgent ?? null,
+    });
+  } catch (err) {
+    logger.error(`Could not record the Main Applicant for ${caseId}`, err instanceof Error ? err.stack : String(err));
+  }
 }
 
 const touchesTracked = (update: any): boolean => {
@@ -208,9 +318,19 @@ export function caseTrackingPlugin(schema: Schema) {
     ) {
       this.paidAt = new Date();
     }
+    // Partner 1 (the Main Applicant) is fixed now (case-roles.ts); recorded
+    // once the save has gone through.
+    if (!this.isNew && this.isModified('rolesEstablishedAt') && this.rolesEstablishedAt) {
+      this.$locals.mainApplicant = { swapped: this.isModified('owner') };
+    }
   });
 
   schema.post('save', async function (doc: any) {
+    const designated = doc.$locals.mainApplicant;
+    if (designated) {
+      delete doc.$locals.mainApplicant;
+      await recordMainApplicant(doc.db, doc, designated.swapped);
+    }
     const prev: Snapshot | undefined = doc.$locals.trackedPrev;
     const next = snapshot(doc);
     doc.$locals.trackedPrev = next;
