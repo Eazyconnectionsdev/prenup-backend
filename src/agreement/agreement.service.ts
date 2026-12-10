@@ -378,6 +378,7 @@ export class AgreementService {
       roleTag: 'CM',
       versionLabel: 'Case Manager Stage Baseline',
       isCurrent: true,
+
       previousVersionId: latestUserVersion._id,
     });
 
@@ -418,6 +419,7 @@ export class AgreementService {
 
   // Creates the lawyer-stage baseline on demand; does nothing if it already
   // exists. The trigger is the case manager approving the case
+
   // (CaseManagerService.approveCase), which freezes the approved CM draft as
   // what the solicitors work from. Also called when the CM assigns lawyers,
   // and as a backstop on a lawyer's first check-out, for cases approved
@@ -480,6 +482,7 @@ export class AgreementService {
       caseId: c._id,
       majorVersion: AgreementStage.LAWYER,
       minorVersion: 0,
+
       s3Bucket: latestCmVersion.s3Bucket,
 
       s3Key: latestCmVersion.s3Key,
@@ -548,6 +551,7 @@ export class AgreementService {
     const latestVersion = await this.documentVersion
       .findOne({ caseId: c._id, majorVersion: AgreementStage.LAWYER })
       .sort({ minorVersion: -1 })
+
       .exec();
 
     if (!latestVersion) {
@@ -562,6 +566,7 @@ export class AgreementService {
       lockedByRole: lawyerRole,
       lockedAt: new Date(),
     });
+
 
     this.eventEmitter.emit(AUDIT_EVENT, {
       module: AuditModuleEnum.AGREEMENT,
@@ -595,6 +600,7 @@ export class AgreementService {
     let amendmentSummary;
     if (amendmentSummaryRaw) {
       try {
+
         amendmentSummary = JSON.parse(amendmentSummaryRaw);
       } catch {
         throw new BadRequestException('amendmentSummary must be valid JSON');
@@ -659,6 +665,7 @@ export class AgreementService {
       userId: actorObjId,
       userRole: lawyerRole,
       notes: `Checked in v${AgreementStage.LAWYER}.${nextMinor}`,
+
     });
 
     return {
@@ -717,6 +724,7 @@ export class AgreementService {
       .lean();
 
     return versions.map((v) => ({
+
       id: v._id.toString(),
       version: `v${v.majorVersion}.${v.minorVersion}`,
       title: v.versionLabel,
@@ -761,8 +769,15 @@ export class AgreementService {
       version: `v${version.majorVersion}.${version.minorVersion}`,
       title: version.versionLabel,
       isCurrent: version.isCurrent,
-      fileUrl: version.s3Url ?? version.s3Key,
+      // Bucket URLs, kept for the staff views that show provenance. They are
+      // not what the download buttons use -- see `downloadVersionFile`.
+      // `s3Key` is no longer returned in their place: it is a bucket key, not
+      // a URL, and the browser resolved it against the frontend's own origin.
+      fileUrl: version.s3Url ?? null,
       pdfUrl: version.pdfUrl ?? null,
+      // What the client can actually fetch, which is what the buttons use.
+      hasDocx: Boolean(version.s3Key),
+      hasPdf: Boolean(version.pdfS3Key),
       fileName: version.originalFileName,
       mimeType: version.mimeType,
       fileSizeBytes: version.fileSizeBytes,
@@ -786,8 +801,74 @@ export class AgreementService {
     };
   }
 
+  /**
+   * Read one version's docx or PDF back out of S3 so the API can serve it.
+   *
+   * Why not just hand the client `s3Url`/`pdfUrl`? Three reasons, and the
+   * first is what made the download buttons do nothing at all:
+   *
+
+   *  1. The client had to `await` the version detail before it knew the URL,
+   *     and a `window.open` after an await has lost the click's user
+   *     activation, so the browser blocks it silently.
+   *  2. The objects carry no `Content-Disposition`, so a browser renders the
+   *     PDF inline instead of saving it -- a preview, not a download.
+   *  3. `<a download>` is ignored cross-origin, and fetching the bytes from
+   *     the bucket directly would need CORS on it, which is not configured.
+   *
+   * Serving them here fixes all three, and means the files no longer have to
+   * be reachable without authentication.
+   */
+  async downloadVersionFile(
+    caseId: string,
+    versionId: string,
+    kind: 'docx' | 'pdf',
+  ): Promise<{ buffer: Buffer; fileName: string; mimeType: string }> {
+    if (!Types.ObjectId.isValid(caseId) || !Types.ObjectId.isValid(versionId)) {
+      throw new BadRequestException('Invalid case or version id');
+    }
+
+    const version = await this.documentVersion
+      .findOne({
+        _id: new Types.ObjectId(versionId),
+        caseId: new Types.ObjectId(caseId),
+      })
+      .lean();
+
+    if (!version) {
+      throw new NotFoundException('Version not found for this case');
+    }
+
+    const key = kind === 'pdf' ? version.pdfS3Key : version.s3Key;
+    if (!key) {
+      // A missing PDF is expected rather than exceptional: generation records
+      // the version even when the render fails, so say which file is absent.
+      throw new NotFoundException(
+        kind === 'pdf'
+          ? 'This version has no PDF. It can be regenerated from the agreement.'
+          : 'This version has no Word file.',
+      );
+    }
+
+    const buffer = await logFailure(
+      `downloading the agreement ${kind} from S3 (${key})`,
+      () => this.s3Service.getFromBucket(key),
+    );
+
+    const base =
+      version.originalFileName?.replace(/\.(docx|pdf)$/i, '') ||
+      `agreement-v${version.majorVersion}.${version.minorVersion}`;
+
+    return {
+      buffer,
+      fileName: `${base}.${kind}`,
+      mimeType: kind === 'pdf' ? PDF_MIME_TYPE : DOCX_MIME_TYPE,
+    };
+  }
+
   async getCurrentLockStatus(caseId: string) {
     if (!Types.ObjectId.isValid(caseId)) {
+
       throw new BadRequestException('Invalid case id');
     }
   }

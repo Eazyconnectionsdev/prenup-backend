@@ -4,14 +4,17 @@ import {
   Get,
   Param,
   Req,
+  Res,
   UploadedFile,
   UseInterceptors,
   UseGuards,
   BadRequestException,
   Body,
   Query,
+  StreamableFile,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 import { AgreementService } from './agreement.service';
 
 import { JwtAuthGuard } from '../common/jwt-auth.guard';
@@ -89,12 +92,45 @@ export class AgreementController {
     return this.agreementService.findAllVersions(caseId);
   }
 
+  @UseGuards(JwtAuthGuard)
   @Get(':documentId/detail')
   getVersionDetail(
     @Param('caseId') caseId: string,
     @Param('documentId') documentId: string,
   ) {
     return this.agreementService.getVersionDetail(caseId, documentId);
+  }
+
+  /**
+   * Serve a version's Word file or PDF as an attachment, behind the same auth
+   * as the rest of the case. See `AgreementService.downloadVersionFile` for
+   * why the stored bucket URLs could not be used by the client.
+   */
+  @UseGuards(JwtAuthGuard)
+  @Get(':documentId/download/:kind')
+  async downloadVersionFile(
+    @Param('caseId') caseId: string,
+    @Param('documentId') documentId: string,
+    @Param('kind') kind: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    if (kind !== 'docx' && kind !== 'pdf') {
+      throw new BadRequestException('kind must be "docx" or "pdf"');
+    }
+
+    const file = await this.agreementService.downloadVersionFile(
+      caseId,
+      documentId,
+      kind,
+    );
+
+    res.set({
+      'Content-Type': file.mimeType,
+      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName)}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Length': String(file.buffer.length),
+    });
+    return new StreamableFile(file.buffer);
   }
 
   @UseGuards(JwtAuthGuard)

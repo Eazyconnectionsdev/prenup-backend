@@ -546,6 +546,7 @@ export const INHERITANCE_SELECTIONS = ['NoneExpected', 'LogDetails'] as const;
 export const INHERITANCE_STATUSES = [
   'FutureExpectation',
   'PendingProbate',
+  'Received',
 ] as const;
 
 export const SPOUSAL_MAINTENANCE_INTENTIONS = [
