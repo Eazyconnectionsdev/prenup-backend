@@ -6,10 +6,12 @@
 // are NOT HttpException, so a deliberate InternalServerErrorException (the kind
 // S3Service throws) used to return a bare 500 to the browser with nothing at
 // all in the server log. Every 500 now leaves a line naming the route, the
-// caller and the cause.
+// caller and the cause, and is recorded for Admin -> Internal Errors.
 
 import { ArgumentsHost, Catch, HttpException, Logger } from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
+import { ErrorLogService } from '../errors/error-log.service';
+import { captureRequestErrorInSentry } from '../errors/sentry';
 import { caseIdFromPath, stripPrefix } from './activity-routes';
 import { SecurityEventKind } from './schemas/tracking.schemas';
 import { SecurityEventService } from './security-event.service';
@@ -23,6 +25,7 @@ export class SecurityExceptionFilter extends BaseExceptionFilter {
   constructor(
     adapter: any,
     private readonly events: SecurityEventService,
+    private readonly errors?: ErrorLogService,
   ) {
     super(adapter);
   }
@@ -66,6 +69,15 @@ export class SecurityExceptionFilter extends BaseExceptionFilter {
       `${req.method} ${path} -> ${status} [${who}] ${detail}${code}`,
     );
     if (err?.stack) serverErrorLogger.error(err.stack);
+
+    // In the background: the response must not wait on, or fail with, this.
+    void this.errors?.captureRequestError(exception, req, status).catch(() => undefined);
+    // And to Sentry (letsprenup-backend), when configured.
+    try {
+      captureRequestErrorInSentry(exception, req, status);
+    } catch {
+      // Reporting must never change the response.
+    }
   }
 
   private maybeLog(exception: HttpException, host: ArgumentsHost) {
