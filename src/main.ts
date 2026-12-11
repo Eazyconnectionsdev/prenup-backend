@@ -1,4 +1,5 @@
-
+// Must stay the first import: Sentry has to load before the modules it watches.
+import './instrument';
 import { ValidationPipe } from '@nestjs/common';
 import { HttpAdapterHost, NestFactory } from '@nestjs/core';
 import helmet from 'helmet';
@@ -9,6 +10,8 @@ import { Express } from 'express';
 import { requestContextMiddleware } from './common/request-context';
 import { SecurityEventService } from './tracking/security-event.service';
 import { SecurityExceptionFilter } from './tracking/security-exception.filter';
+import { ErrorLogService } from './errors/error-log.service';
+import { CapturingLogger } from './errors/capturing-logger';
 import {
   CRASH_LOG_PATH,
   installCrashLogging,
@@ -29,7 +32,12 @@ async function bootstrap() {
 
   try {
     // rawBody: Stripe webhooks are verified against the exact bytes sent.
-    const app = await NestFactory.create(AppModule, { rawBody: true });
+    // logger: prints as Nest's default does, and also records every
+    // logger.error(...) for Admin -> Internal Errors.
+    const app = await NestFactory.create(AppModule, {
+      rawBody: true,
+      logger: new CapturingLogger(),
+    });
 
     const port = Number(process.env.PORT) || 5000;
     const host = process.env.HOST || '127.0.0.1';
@@ -64,11 +72,13 @@ async function bootstrap() {
       new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false }),
     );
 
-    // Refused requests are logged as unauthorized access attempts.
+    // Refused requests are logged as unauthorized access attempts, and 5xx
+    // responses are recorded as internal errors.
     app.useGlobalFilters(
       new SecurityExceptionFilter(
         app.get(HttpAdapterHost).httpAdapter,
         app.get(SecurityEventService),
+        app.get(ErrorLogService),
       ),
     );
 

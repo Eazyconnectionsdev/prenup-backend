@@ -30,6 +30,9 @@ const IGNORED = [
   /^\/payments\/stripe\/webhook/,
   /^\/admin\/reports\//,
   /^\/docs/,
+  // Browser error reports, and Admin -> Internal Errors.
+  /^\/app-issues(\/|$)/,
+  /^\/admin\/internal-errors(\/|$)/,
 ];
 
 export const isIgnored = (path: string) =>
