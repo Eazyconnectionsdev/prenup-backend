@@ -13,6 +13,9 @@ import { S3Service } from '../common/s3.service';
  *                 (versions, locks, notes, documents, timeline, audit and
  *                 status history, invites, payments, security events...);
  *                 accounts that pointed at it are reset to "no case".
+ *                 With deleteAccounts, the clients on it (Partner 1 and
+ *                 Partner 2) are deleted too, so their emails can register
+ *                 again; a client who is also on another case is kept.
  *   client        their own cases (as above); on a case where they were only
  *                 the invited partner they are unlinked from it.
  *   case manager  unassigned from their cases; their agreement locks released.
@@ -21,6 +24,8 @@ import { S3Service } from '../common/s3.service';
  * Admin and superadmin accounts are never deleted here.
  */
 export type DataKind = 'cases' | 'clients' | 'case-managers' | 'lawyers';
+export type DataDeleteOptions = { resetCaseNumbers?: boolean; deleteAccounts?: boolean };
+type KeptAccount = { name: string; email: string; otherCases: string[] };
 export const DATA_KINDS: DataKind[] = ['cases', 'clients', 'case-managers', 'lawyers'];
 
 const oids = (ids: string[]) =>
@@ -160,16 +165,54 @@ export class AdminDataService {
     return out;
   }
 
+  /**
+   * The client accounts on these cases: those on no other case are deleted
+   * with them; those also on another case are kept (and listed, so the admin
+   * knows why).
+   */
+  private async caseAccounts(found: any[], caseIds: Types.ObjectId[]) {
+    const users = this.col('users');
+    const ids = new Set<string>();
+    found.forEach((c: any) => [c.owner, c.invitedUser].filter(Boolean).forEach((u: any) => ids.add(String(u))));
+    (await users.find({ inviteCaseId: { $in: caseIds } }, { projection: { _id: 1 } }).toArray()).forEach((u: any) =>
+      ids.add(String(u._id)),
+    );
+    // Clients only: staff are never deleted from the Cases tab.
+    const people = await users
+      .find({ _id: { $in: oids([...ids]) }, role: 'end_user' }, { projection: { firstName: 1, middleName: 1, lastName: 1, email: 1, inviteCaseId: 1 } })
+      .toArray();
+    const remove: Types.ObjectId[] = [];
+    const kept: KeptAccount[] = [];
+    for (const u of people as any[]) {
+      const others = await this.col('cases')
+        .find(
+          {
+            _id: { $nin: caseIds },
+            $or: [{ owner: u._id }, { invitedUser: u._id }, ...(u.inviteCaseId ? [{ _id: u.inviteCaseId }] : [])],
+          },
+          { projection: { caseNumber: 1 } },
+        )
+        .toArray();
+      if (others.length) {
+        kept.push({ name: fullName(u), email: u.email ?? '', otherCases: others.map((c: any) => c.caseNumber || String(c._id)) });
+      } else {
+        remove.push(u._id);
+      }
+    }
+    return { remove, kept };
+  }
+
   /** What deleting these records would remove or change, without doing it. */
-  async preview(kind: DataKind, ids: string[]) {
-    const plan = await this.plan(kind, ids);
+  async preview(kind: DataKind, ids: string[], opts: DataDeleteOptions = {}) {
+    const plan = await this.plan(kind, ids, opts);
     return {
       kind,
       selected: plan.selected,
       skipped: plan.skipped,
+      keptAccounts: plan.keptAccounts,
       willDelete: {
         cases: plan.caseIds.length,
-        clients: kind === 'clients' ? plan.userIds.length : 0,
+        clients: kind === 'clients' || kind === 'cases' ? plan.userIds.length : 0,
         caseManagers: kind === 'case-managers' ? plan.userIds.length : 0,
         lawyers: plan.lawyerIds.length,
         lawyerLogins: kind === 'lawyers' ? plan.userIds.length : 0,
@@ -183,7 +226,7 @@ export class AdminDataService {
     };
   }
 
-  private async plan(kind: DataKind, rawIds: string[]) {
+  private async plan(kind: DataKind, rawIds: string[], opts: DataDeleteOptions = {}) {
     if (!DATA_KINDS.includes(kind)) throw new BadRequestException('Unknown data type');
     const ids = oids(rawIds ?? []);
     if (!ids.length) throw new BadRequestException('Select at least one record');
@@ -192,11 +235,18 @@ export class AdminDataService {
     let userIds: Types.ObjectId[] = [];
     let lawyerIds: Types.ObjectId[] = [];
     let unlinkPartnerCaseIds: Types.ObjectId[] = [];
+    let keptAccounts: KeptAccount[] = [];
     let selected = 0;
 
     if (kind === 'cases') {
-      caseIds = (await this.col('cases').find({ _id: { $in: ids } }, { projection: { _id: 1 } }).toArray()).map((c: any) => c._id);
+      const found = await this.col('cases').find({ _id: { $in: ids } }, { projection: { _id: 1, owner: 1, invitedUser: 1 } }).toArray();
+      caseIds = found.map((c: any) => c._id);
       selected = caseIds.length;
+      if (opts.deleteAccounts && caseIds.length) {
+        const accounts = await this.caseAccounts(found, caseIds);
+        userIds = accounts.remove;
+        keptAccounts = accounts.kept;
+      }
     } else if (kind === 'clients' || kind === 'case-managers') {
       const role = kind === 'clients' ? 'end_user' : 'case_manager';
       // Only accounts of that role: an admin id slipped in is never touched.
@@ -218,14 +268,14 @@ export class AdminDataService {
       // Only lawyer logins, never a staff account that happens to be linked.
       userIds = (await users.find({ _id: { $in: oids([...logins]) }, role: 'lawyer' }, { projection: { _id: 1 } }).toArray()).map((u: any) => u._id);
     }
-    return { selected, skipped: ids.length - selected, caseIds, userIds, lawyerIds, unlinkPartnerCaseIds };
+    return { selected, skipped: ids.length - selected, caseIds, userIds, lawyerIds, unlinkPartnerCaseIds, keptAccounts };
   }
 
   // ---------------------------------------------------------------- deleting
 
-  async delete(kind: DataKind, ids: string[], confirm: string, actor: any, opts: { resetCaseNumbers?: boolean } = {}) {
+  async delete(kind: DataKind, ids: string[], confirm: string, actor: any, opts: DataDeleteOptions = {}) {
     if (confirm !== 'DELETE') throw new BadRequestException('Type DELETE to confirm');
-    const plan = await this.plan(kind, ids);
+    const plan = await this.plan(kind, ids, opts);
     if (!plan.selected) throw new BadRequestException('None of the selected records exist any more');
     // Checked before anything is deleted, so a refused reset never leaves a
     // half-done deletion behind.
@@ -306,13 +356,13 @@ export class AdminDataService {
       module: 'Admin',
       entityType: 'DataDeletion',
       action: 'DELETED',
-      notes: `Admin data deletion (${kind}): ${plan.selected} selected; removed ${JSON.stringify(removed)}${caseNumbersReset ? '; case numbering reset' : ''}`,
+      notes: `Admin data deletion (${kind}${kind === 'cases' && opts.deleteAccounts ? ', with client accounts' : ''}): ${plan.selected} selected; removed ${JSON.stringify(removed)}${plan.keptAccounts.length ? `; kept ${plan.keptAccounts.length} account(s) on other cases` : ''}${caseNumbersReset ? '; case numbering reset' : ''}`,
       userId: actorId && Types.ObjectId.isValid(String(actorId)) ? new Types.ObjectId(String(actorId)) : null,
       createdAt: new Date(),
       updatedAt: new Date(),
     });
     this.logger.warn(`Data deletion by ${actorId}: ${kind} x${plan.selected} -> ${JSON.stringify(removed)}`);
 
-    return { kind, selected: plan.selected, removed, caseNumbersReset };
+    return { kind, selected: plan.selected, removed, caseNumbersReset, keptAccounts: plan.keptAccounts };
   }
 }
