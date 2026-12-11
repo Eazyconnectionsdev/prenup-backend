@@ -4,6 +4,7 @@ import { PassportModule } from '@nestjs/passport';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { UsersModule } from '../users/users.module';
 import { AuthService } from './auth.service';
+import { GoogleAuthService } from './google-auth.service';
 import { AuthController } from './auth.controller';
 import { MailModule } from '../mail/mail.module';
 import { CasesModule } from '../cases/cases.module';
@@ -29,7 +30,7 @@ import { LocationService } from '../common/location.service';
     }),
     MongooseModule.forFeature([{ name: User.name, schema: UserSchema }]),
   ],
-  providers: [AuthService, JwtStrategy, LocationService],
+  providers: [AuthService, GoogleAuthService, JwtStrategy, LocationService],
   controllers: [AuthController],
   exports: [AuthService],
 })

@@ -48,6 +48,32 @@ export function buildWelcomeVerificationEmail(p: { firstName?: string | null; ot
 }
 
 // ---------------------------------------------------------------------------
+// EM-001 (Google variant): welcome for an account created with "Continue with
+// Google". Google has verified the address, so there is no code to enter.
+// ---------------------------------------------------------------------------
+export function buildGoogleWelcomeEmail(p: { firstName?: string | null; dashboardUrl: string }) {
+  const subject = `Welcome to ${BRAND} – Your Account Is Ready`;
+  const text =
+    `${hello(p.firstName)}\n\n` +
+    `Welcome to ${BRAND}! Your account has been created with your Google account, and your email address is already verified.\n\n` +
+    `To sign in, choose "Continue with Google". If you would also like to sign in with a password, use "Forgot password" on the sign-in page to set one.\n\n` +
+    `Go to your dashboard: ${p.dashboardUrl}\n\n` +
+    `If you did not create a ${BRAND} account, please contact us.\n\n${SIGN_OFF_TEXT}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: `Welcome to ${BRAND_HTML}`,
+    heading: 'Your Account Is Ready',
+    icon: '🎉',
+    body: `${helloHtml(p.firstName)}<br/><br/>
+           Welcome to ${BRAND_HTML}! Your account has been created with your Google account, and your email address is already verified.<br/><br/>
+           To sign in, choose <strong>Continue with Google</strong>. If you would also like to sign in with a password, use <strong>Forgot password</strong> on the sign-in page to set one.`,
+    ctaLabel: 'Go To Your Dashboard',
+    ctaUrl: p.dashboardUrl,
+    footerNote: `If you did not create a ${BRAND_HTML} account, please contact us.<br/><br/>${SIGN_OFF_HTML}`,
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
 // EM-003 Partner Registration Confirmation (Partner 2's welcome)
 // ---------------------------------------------------------------------------
 export function buildPartnerWelcomeEmail(p: { firstName?: string | null; inviterName?: string | null; dashboardUrl: string }) {

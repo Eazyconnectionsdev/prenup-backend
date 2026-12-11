@@ -34,6 +34,7 @@ import {
 import {
   buildWelcomeVerificationEmail,
   buildPartnerWelcomeEmail,
+  buildGoogleWelcomeEmail,
   buildPaymentConfirmedEmail,
   buildPaymentFailedEmail,
   buildCoupleCaseManagerAssignedEmail,
@@ -345,6 +346,15 @@ export class MailService implements OnModuleInit {
       : 'This code expires shortly.';
     const mail = buildWelcomeVerificationEmail({ firstName: opts?.firstName, otp, expiryText });
     return this.sendRaw({ to: email, ...mail });
+  }
+
+  /** EM-001, Google variant: welcome for an account made with Google (no code). */
+  async sendGoogleWelcome(to: string, opts: { firstName?: string | null }) {
+    const mail = buildGoogleWelcomeEmail({
+      firstName: opts.firstName,
+      dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+    });
+    return this.sendRaw({ to, ...mail });
   }
 
   /**

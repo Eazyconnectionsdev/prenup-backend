@@ -36,6 +36,8 @@ import { ResendOtpDto } from './dto/resend-otp.dto';
 import { UsersService } from '../users/users.service';
 import { LocationService } from '../common/location.service';
 import { SecurityEventService } from '../tracking/security-event.service';
+import { GoogleAuthDto } from './dto/google-auth.dto';
+import { GoogleAuthService } from './google-auth.service';
 
 // import cookie helpers from same folder (adjust path if you put cookie.utils elsewhere)
 import { DEFAULT_COOKIE_OPTIONS, cookieOptionsWithMaxAge } from './cookie.utils';
@@ -49,6 +51,7 @@ export class AuthController {
     private partnerInviteService: PartnerInviteService,
     private locationService: LocationService,
     private securityEvents: SecurityEventService,
+    private googleAuth: GoogleAuthService,
   ) { }
 
   @Post('register')
@@ -139,6 +142,67 @@ export class AuthController {
             ? userCase._id.toString()
             : userCase.id.toString()
           : null,
+    };
+  }
+
+  // "Continue with Google" (clients only): signs in, or from the register
+  // page creates the account. Same session cookie and answer as /login.
+  @Post('google')
+  @HttpCode(200)
+  async google(@Body() dto: GoogleAuthDto, @Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    // A token Google did not sign (or for another app) is not a sign-in
+    // attempt for any account, so it is not put on an account's record.
+    const identity = await this.googleAuth.verify(dto.credential);
+
+    let result: Awaited<ReturnType<GoogleAuthService['authenticate']>>;
+    try {
+      result = await this.googleAuth.authenticate(identity, dto, req.ip);
+    } catch (err) {
+      const known = await this.usersService.findByEmail(identity.email).catch(() => null);
+      void this.securityEvents.loginFailed(
+        identity.email,
+        `Google sign-in refused: ${(err as any)?.message || 'error'}`,
+        known,
+      );
+      throw err;
+    }
+
+    const { user, isNewUser } = result;
+    const userId = (user._id as any).toString();
+    void this.usersService.recordLogin(userId);
+    void this.securityEvents.loginSucceeded(
+      user,
+      isNewUser ? 'Created an account with Google and logged in' : 'Logged in with Google',
+    );
+    void this.locationService.capture(userId, req.ip, 'login');
+
+    const signed = this.authService.signUser(user);
+    const maxAge = signed.expiresAt ? Math.max(0, signed.expiresAt - Date.now()) : 7 * 24 * 60 * 60 * 1000;
+    res.cookie('access_token', signed.token, cookieOptionsWithMaxAge(maxAge));
+
+    const userCase = await this.casesService.findByCaseId(user.inviteCaseId);
+    return {
+      success: true,
+      isNewUser,
+      user: {
+        _id: userId,
+        firstName: user.firstName,
+        middleName: user.middleName,
+        lastName: user.lastName,
+        email: user.email,
+        phone: (user as any).phone,
+        suffix: user.suffix,
+        dateOfBirth: user.dateOfBirth ? user.dateOfBirth.toISOString() : null,
+        role: user.role,
+        inviteCaseId: user.inviteCaseId,
+        invitedBy: user.invitedBy,
+        invitedUser: user.invitedUser,
+        endUserType: user.endUserType,
+        acceptedTerms: !!(user as any).acceptedTerms,
+        marketingConsent: !!(user as any).marketingConsent,
+        paymentDone: !!(user as any).paymentDone,
+      },
+      caseId: userCase?._id ? String(userCase._id) : null,
     };
   }
 

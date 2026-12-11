@@ -18,6 +18,13 @@ export class User {
   @Prop({ required: true, select: false })
   passwordHash!: string;
 
+  // The Google account ("sub") this person signs in with, once they have
+  // used "Continue with Google". Absent for everyone else (see the index
+  // below). An account made with Google gets a random password nobody knows;
+  // "Forgot password" lets its owner set a real one.
+  @Prop({ type: String, select: false })
+  googleId?: string;
+
   @Prop({ type: String, default: null })
   firstName?: string | null;
 
@@ -149,3 +156,10 @@ export class User {
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);
+
+// One account per Google identity. Partial, so accounts without Google are
+// left out of the index instead of colliding on an empty value.
+UserSchema.index(
+  { googleId: 1 },
+  { unique: true, partialFilterExpression: { googleId: { $type: 'string' } } },
+);
