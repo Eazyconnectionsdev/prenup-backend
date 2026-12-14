@@ -7,6 +7,11 @@ class DataSelectionDto {
   @IsArray()
   @IsString({ each: true })
   ids!: string[];
+
+  // Cases tab: also delete the clients on the cases (those on no other case).
+  @IsOptional()
+  @IsBoolean()
+  deleteAccounts?: boolean;
 }
 
 class DataDeleteDto extends DataSelectionDto {
@@ -56,7 +61,7 @@ export class AdminDataController {
   @Post(':kind/preview')
   preview(@Req() req, @Param('kind') kind: string, @Body() body: DataSelectionDto) {
     this.admin(req);
-    return this.data.preview(this.kind(kind), body.ids);
+    return this.data.preview(this.kind(kind), body.ids, { deleteAccounts: body.deleteAccounts });
   }
 
   @Post(':kind/delete')
@@ -64,6 +69,7 @@ export class AdminDataController {
     const user = this.admin(req);
     return this.data.delete(this.kind(kind), body.ids, body.confirm, user, {
       resetCaseNumbers: body.resetCaseNumbers,
+      deleteAccounts: body.deleteAccounts,
     });
   }
 }
