@@ -616,6 +616,18 @@ export class CaseManagerService {
       );
     }
 
+    // The case manager approves on each partner's confirmation document, so
+    // both must be on file (POST p1-confirmation / p2-confirmation) first.
+    const missing = [
+      !caseDoc.p1Confirmed ? 'Partner 1' : null,
+      !caseDoc.p2Confirmed ? 'Partner 2' : null,
+    ].filter(Boolean);
+    if (missing.length) {
+      throw new BadRequestException(
+        `Upload the confirmation document for ${missing.join(' and ')} before approving the case.`,
+      );
+    }
+
     // The route guard (CmActionGuard 'review') has already checked the case is
     // with this case manager. Approval also hands the solicitors the case
     // manager's agreement draft, so there must be one: carry the couple's
@@ -754,6 +766,13 @@ export class CaseManagerService {
     file: any,
     userId: string,
   ) {
+    // The confirmation is the document: without one there is nothing to
+    // record, and approval depends on this flag.
+    if (!file) {
+      throw new BadRequestException(
+        'Choose the confirmation document to upload.',
+      );
+    }
 
     const c =
       await this.caseModel.findById(
@@ -765,6 +784,10 @@ export class CaseManagerService {
         'Case not found',
       );
     }
+
+    // Kept with the case documents, like the other files the case manager
+    // attaches (it used to be discarded, and only the flag set).
+    await this.uploadDocument(caseId, file, userId);
 
     c.p1Confirmed = true;
 
@@ -790,6 +813,13 @@ export class CaseManagerService {
     file: any,
     userId: string,
   ) {
+    // The confirmation is the document: without one there is nothing to
+    // record, and approval depends on this flag.
+    if (!file) {
+      throw new BadRequestException(
+        'Choose the confirmation document to upload.',
+      );
+    }
 
     const c =
       await this.caseModel.findById(
@@ -801,6 +831,10 @@ export class CaseManagerService {
         'Case not found',
       );
     }
+
+    // Kept with the case documents, like the other files the case manager
+    // attaches (it used to be discarded, and only the flag set).
+    await this.uploadDocument(caseId, file, userId);
 
     c.p2Confirmed = true;
 

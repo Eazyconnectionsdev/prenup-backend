@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import crypto from 'crypto';
-import { Model, Types } from 'mongoose';
+import { Error as MongooseError, Model, Types } from 'mongoose';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AUDIT_EVENT } from '../common/audit-log/events/audit.event';
@@ -1842,7 +1842,25 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       }
     }
 
-    await c.save();
+    try {
+      await c.save();
+    } catch (err) {
+      // An answer the schema refuses (an unknown answer code, a blank choice)
+      // is for the person saving to fix: say which, rather than a bare 500.
+      if (err instanceof MongooseError.ValidationError) {
+        const prefix = `${section}.${field}.`;
+        const reasons = Object.entries(err.errors).map(([path, e]: [string, any]) => {
+          const where = path.startsWith(prefix) ? path.slice(prefix.length) : path;
+          if (e?.kind !== 'enum') return e?.message ?? `${where} is not valid.`;
+          const value = e.value === '' || e.value == null ? 'blank' : `"${e.value}"`;
+          return `${where} cannot be ${value}.`;
+        });
+        throw new BadRequestException(
+          `This form could not be saved: ${reasons.join(' ')}`,
+        );
+      }
+      throw err;
+    }
 
     this.recordAudit({
       caseId: c._id,
