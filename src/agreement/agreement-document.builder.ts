@@ -176,38 +176,134 @@ function addFieldGroupsToDoc(
     }
 
     for (const [key, value] of Object.entries(data)) {
-      sections.push(
-        new Paragraph({
-          children: [
-            new TextRun({ text: `${formatFieldLabel(key)}: `, bold: true, color: THEME.navy }),
-            new TextRun({ text: formatFieldValue(value) }),
-          ],
-          spacing: { after: 80 },
-        }),
-      );
+      if (HIDDEN_KEYS.has(key)) continue;
+      addField(sections, formatFieldLabel(key), value, 0);
     }
 
     sections.push(new Paragraph({ text: '', spacing: { after: 120 } }));
   }
 }
 
+// Row ids and mongo internals identify a row to the app; they are not answers.
+const HIDDEN_KEYS = new Set(['id', '_id', '__v']);
+
+const INDENT_STEP = 360; // twips (1/4 inch)
+
+/**
+ * One answer. Nested answers (a treatment block, the special circumstances)
+ * and lists of rows (properties, children, debts, inheritances...) are written
+ * out field by field, indented under their heading, so every answer the forms
+ * collect is readable in the document rather than dumped as JSON.
+ */
+function addField(sections: Paragraph[], label: string, value: unknown, level: number): void {
+  const plain = toPlain(value);
+
+  if (Array.isArray(plain) && plain.some(isPlainObject)) {
+    pushHeadingLine(sections, label, level);
+    plain.forEach((item, index) => {
+      if (isPlainObject(item)) {
+        pushHeadingLine(sections, `${singular(label)} ${index + 1}`, level + 1);
+        addObjectFields(sections, item, level + 2);
+      } else {
+        pushValueLine(sections, `${singular(label)} ${index + 1}`, item, level + 1);
+      }
+    });
+    return;
+  }
+
+  if (isPlainObject(plain)) {
+    const entries = Object.entries(plain).filter(([k]) => !HIDDEN_KEYS.has(k));
+    if (!entries.length) {
+      pushValueLine(sections, label, null, level);
+      return;
+    }
+    pushHeadingLine(sections, label, level);
+    addObjectFields(sections, plain, level + 1);
+    return;
+  }
+
+  pushValueLine(sections, label, plain, level);
+}
+
+function addObjectFields(sections: Paragraph[], obj: Record<string, unknown>, level: number): void {
+  for (const [key, value] of Object.entries(obj)) {
+    if (HIDDEN_KEYS.has(key)) continue;
+    addField(sections, formatFieldLabel(key), value, level);
+  }
+}
+
+function pushHeadingLine(sections: Paragraph[], label: string, level: number): void {
+  sections.push(
+    new Paragraph({
+      indent: { left: INDENT_STEP * level },
+      children: [new TextRun({ text: `${label}:`, bold: true, color: THEME.navy })],
+      spacing: { after: 60 },
+    }),
+  );
+}
+
+function pushValueLine(sections: Paragraph[], label: string, value: unknown, level: number): void {
+  sections.push(
+    new Paragraph({
+      indent: { left: INDENT_STEP * level },
+      children: [
+        new TextRun({ text: `${label}: `, bold: true, color: THEME.navy }),
+        new TextRun({ text: formatFieldValue(value) }),
+      ],
+      spacing: { after: 80 },
+    }),
+  );
+}
+
+/** Subdocuments and ObjectIds become plain values before they are written. */
+function toPlain(value: unknown): unknown {
+  if (value && typeof (value as any).toObject === 'function') {
+    return (value as any).toObject();
+  }
+  if (value && typeof (value as any).toHexString === 'function') {
+    return (value as any).toHexString();
+  }
+  return value;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    !(value instanceof Date)
+  );
+}
+
+/** A row heading from its list label: "Children" -> "Child", "Businesses" -> "Business". */
+function singular(label: string): string {
+  if (/children$/i.test(label)) return label.replace(/ren$/i, '');
+  if (/savings$/i.test(label)) return label;
+  if (/sses$/i.test(label)) return label.replace(/es$/i, '');
+  if (/(ies)$/i.test(label)) return label.replace(/ies$/i, 'y');
+  if (/rows$/i.test(label)) return label.replace(/s$/i, '');
+  if (/[^s]s$/i.test(label)) return label.replace(/s$/i, '');
+  return label;
+}
+
 function formatFieldLabel(key: string): string {
-  return key.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/_/g, ' ')
+    .replace(/^./, (c) => c.toUpperCase());
 }
 
 function formatFieldValue(value: unknown): string {
-  if (value === null || value === undefined || value === '') return 'N/A';
-  if (Array.isArray(value)) {
-    if (!value.length) return 'N/A';
-    return value
-      .map((item) =>
-        item !== null && typeof item === 'object' ? JSON.stringify(item) : String(item),
-      )
-      .join(', ');
+  const plain = toPlain(value);
+  if (plain === null || plain === undefined || plain === '') return 'N/A';
+  if (typeof plain === 'boolean') return plain ? 'Yes' : 'No';
+  if (Array.isArray(plain)) {
+    if (!plain.length) return 'N/A';
+    return plain.map((item) => formatFieldValue(item)).join(', ');
   }
-  if (value instanceof Date) return value.toLocaleDateString('en-GB');
-  if (typeof value === 'object') return JSON.stringify(value);
-  return String(value);
+  if (plain instanceof Date) return plain.toLocaleDateString('en-GB');
+  if (typeof plain === 'object') return JSON.stringify(plain);
+  return String(plain);
 }
 
 async function enableTrackChangesByDefault(docxBuffer: Buffer): Promise<Buffer> {
