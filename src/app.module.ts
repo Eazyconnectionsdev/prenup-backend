@@ -18,6 +18,8 @@ import { TrackingModule } from './tracking/tracking.module';
 import { PaymentsModule } from './payments/payments.module';
 import { GdprModule } from './gdpr/gdpr.module';
 import { ReportsModule } from './reports/reports.module';
+import { ErrorLogModule } from './errors/error-log.module';
+import { SentryModule } from '@sentry/nestjs/setup';
 
 
 import { AppController } from './app.controller';
@@ -25,10 +27,15 @@ import { AppService } from './app.service';
 
 @Module({
   imports: [
+    // Names Sentry events after the route that handled them. Errors are sent
+    // from SecurityExceptionFilter (not SentryGlobalFilter, which would
+    // replace that filter).
+    SentryModule.forRoot(),
     ConfigModule.forRoot({ isGlobal: true }),
     MongooseModule.forRoot(Config.mongoURI),
     EventEmitterModule.forRoot(),
     TrackingModule,
+    ErrorLogModule,
     PaymentsModule,
     UsersModule,
     AuthModule,

@@ -52,6 +52,8 @@ import { MailModule } from '../../mail/mail.module';
 import { AgreementModule } from '../../agreement/agreement.module';
 import { CaseManagerController } from './case-manager.controller';
 import { CaseManagerService } from './case-manager.service';
+import { CaseAutoArchiveService } from './case-auto-archive.service';
+import { CaseInactivityReminderService } from './case-inactivity-reminder.service';
 
 @Module({
   imports: [
@@ -111,10 +113,14 @@ import { CaseManagerService } from './case-manager.service';
 
   providers: [
     CaseManagerService,
+    CaseAutoArchiveService,
+    CaseInactivityReminderService,
   ],
 
   exports: [
     CaseManagerService,
+    CaseAutoArchiveService,
+    CaseInactivityReminderService,
   ],
 })
 export class CaseManagerModule {}

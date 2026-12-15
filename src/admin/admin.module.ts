@@ -1,3 +1,5 @@
+import { AdminDataController } from './admin-data.controller';
+import { AdminDataService } from './admin-data.service';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AdminController } from './admin.controller';
@@ -26,8 +28,8 @@ import { MailModule } from '../mail/mail.module';
       { name: Settings.name, schema: SettingsSchema },
     ]),
   ],
-  controllers: [AdminController],
-  providers: [AdminService],
+  controllers: [AdminController, AdminDataController],
+  providers: [AdminService, AdminDataService],
   exports: [AdminService],
 })
 export class AdminModule {}

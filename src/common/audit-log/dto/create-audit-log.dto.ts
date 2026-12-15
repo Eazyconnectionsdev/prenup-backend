@@ -7,7 +7,8 @@ export class CreateAuditLogDto {
   entityId!: Types.ObjectId | string;
   caseId!: Types.ObjectId | string;
   action!: AuditAction;
-  userId!: Types.ObjectId | string;
+  /** Left out (or null) for System actions. */
+  userId?: Types.ObjectId | string | null;
 
   userRole?: string;
   stage?: string;

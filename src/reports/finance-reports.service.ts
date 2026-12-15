@@ -42,6 +42,7 @@ export class FinanceReportsService {
   private baseMatch(f: ReportFilters, opts: { skipDate?: boolean } = {}) {
     const q: any = opts.skipDate ? {} : { ...dateMatch(f, 'occurredAt') };
     if (f.serviceGroups.length) q.serviceGroup = { $in: f.serviceGroups };
+    if (f.agreementTypes.length) q.service = { $in: f.agreementTypes };
     if (f.caseQuery) {
       const rx = { $regex: escapeRegex(f.caseQuery), $options: 'i' };
       q.$or = [{ caseNumber: rx }, { transactionId: rx }, { providerReference: rx }];

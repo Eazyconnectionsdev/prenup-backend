@@ -6,6 +6,10 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import { AuditLog, AuditLogDocument } from './schemas/audit-log.schema';
 import { CreateAuditLogDto } from './dto/create-audit-log.dto';
+import { RequestContext } from '../request-context';
+
+const toObjectId = (v: unknown): Types.ObjectId | null =>
+  v && Types.ObjectId.isValid(String(v)) ? new Types.ObjectId(String(v)) : null;
 
 
 @Injectable()
@@ -19,20 +23,24 @@ export class AuditLogService {
 
   async log(dto: CreateAuditLogDto): Promise<AuditLogDocument | null> {
     try {
+      // Who, and from where, default to the request being served, so every
+      // entry can show them in its details.
+      const ctx = RequestContext.get();
       const entry = new this.auditLogModel({
         module: dto.module,
         entityType: dto.entityType,
         entityId: new Types.ObjectId(dto.entityId),
         caseId: new Types.ObjectId(dto.caseId),
         action: dto.action,
-        userId: new Types.ObjectId(dto.userId),
-        userRole: dto.userRole,
+        // No actor means System -- never a made-up id.
+        userId: toObjectId(dto.userId),
+        userRole: dto.userRole ?? ctx?.user?.role,
         stage: dto.stage,
         changedFields: dto.changedFields,
         notes: dto.notes,
 
-        ipAddress: dto.ipAddress,
-        userAgent: dto.userAgent,
+        ipAddress: dto.ipAddress ?? ctx?.ip,
+        userAgent: dto.userAgent ?? ctx?.userAgent,
       });
 
       return await entry.save();

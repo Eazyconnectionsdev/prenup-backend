@@ -1,5 +1,7 @@
 import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
 import { AuditLogService } from './audit-log.service';
+import { AuditAction, AuditModule } from './enum/audit-action.enum';
+import { RequestContext } from '../request-context';
 import { JwtAuthGuard } from '../jwt-auth.guard';
 import { Roles } from '../roles.decorator';
 import { RolesGuard } from '../roles.guard';
@@ -18,6 +20,17 @@ export class AuditLogController {
     @Query('limit') limit?: string,
     @Query('skip') skip?: string,
   ) {
+    // Looking at a case's audit trail is itself recorded, so who viewed it is traceable.
+    await this.auditLogService.log({
+      module: AuditModule.CASE,
+      entityType: 'Case',
+      entityId: caseId,
+      caseId,
+      action: AuditAction.AUDIT_LOG_ACCESSED,
+      userId: RequestContext.get()?.user?.id ?? null,
+      notes: 'Case audit trail viewed',
+    });
+
     return this.auditLogService.getCaseTimeline(caseId, {
       limit: limit ? Number(limit) : undefined,
       skip: skip ? Number(skip) : undefined,

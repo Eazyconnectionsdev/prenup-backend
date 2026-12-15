@@ -44,7 +44,11 @@ export const AGREEMENT_TYPES = [
   'prenup-civil',
   'postnup-marriage',
   'postnup-civil',
+  // Legacy: cohabitation cases from before the living-arrangement question.
   'cohabitation',
+  // Cohabitation, split by the couple's living arrangement.
+  'cohabitation-living',
+  'cohabitation-planning',
   'help-choose',
 ] as const;
 
@@ -543,6 +547,8 @@ export const FUTURE_GIFTS_TREATMENTS = [
 
 export const INHERITANCE_SELECTIONS = ['NoneExpected', 'LogDetails'] as const;
 
+// 'FutureExpectation' is shown as "Expected" and 'PendingProbate' as
+// "Pending (in probate or settlement)".
 export const INHERITANCE_STATUSES = [
   'FutureExpectation',
   'PendingProbate',
@@ -555,13 +561,23 @@ export const SPOUSAL_MAINTENANCE_INTENTIONS = [
   'Custom',
 ] as const;
 
+// Current answers first. The older codes are still accepted so cases saved
+// before the questions were reworded keep validating; the form no longer
+// offers them.
 export const CRITICAL_ILLNESS_SAFEGUARDS = [
+  'ReviewAgreement',
+  'NoSpecificReview',
+  'Custom',
+  // legacy
   'TermsFixed',
   'Voidable',
-  'Custom',
 ] as const;
 
 export const DEATH_WILLS_ALIGNMENTS = [
+  'FollowWills',
+  'ReviewOnDeath',
+  'Custom',
+  // legacy
   'MirrorDivorce',
   'ProvideDifferently',
   'Unsure',
@@ -569,9 +585,12 @@ export const DEATH_WILLS_ALIGNMENTS = [
 
 export const REVIEW_TRIGGER_TYPES = ['Never', 'Standard', 'Custom'] as const;
 
+// 'career_change' is shown as "a significant change in health, disability
+// or ability to work".
 export const STANDARD_MILESTONES = [
   'child_birth',
   'career_change',
+  'financial_change',
   '5_year',
   '10_year',
 ] as const;
@@ -696,6 +715,9 @@ export class MatrimonialAgreement {
   @Prop({ type: String, enum: DEATH_WILLS_ALIGNMENTS, default: null })
   deathWillsAlignment?: string | null;
 
+  @Prop({ type: String, default: '' })
+  customDeathWills?: string;
+
   @Prop({ type: String, enum: REVIEW_TRIGGER_TYPES, default: null })
   reviewTriggerType?: string | null;
 
@@ -813,6 +835,20 @@ export class Case {
     default: null,
   })
   paidAt?: Date | null;
+
+  // When Partner 1 and Partner 2 were fixed: at the first successful payment
+  // (the payer is P1), never changed afterwards. See case-roles.ts.
+  @Prop({ type: Date, default: null })
+  rolesEstablishedAt?: Date | null;
+
+  // 'payment' (the payer became P1) or 'staff' (marked paid by staff).
+  @Prop({ type: String, default: null })
+  rolesEstablishedBy?: string | null;
+
+  // An initial payment in progress ({ by, at }), so a second attempt for the
+  // same case cannot also go through. Cleared when the payment ends.
+  @Prop({ type: Object, default: null })
+  paymentClaim?: { by: Types.ObjectId; at: Date } | null;
 
   @Prop({
     type: String,
@@ -1019,6 +1055,14 @@ export class Case {
   })
   cmReturnReason?: string | null;
 
+  // The case manager's note to each partner when the case was returned to
+  // draft. Each partner is shown and emailed only their own.
+  @Prop({
+    type: Object,
+    default: null,
+  })
+  cmReturnNotes?: { p1?: string; p2?: string } | null;
+
   // =====================================================
   // CLIENT CONFIRMATION
   // =====================================================
@@ -1163,6 +1207,18 @@ export class Case {
     default: null,
   })
   abandonedAt?: Date | null;
+
+  // =====================================================
+  // INACTIVITY REMINDERS (CaseInactivityReminderService)
+  // Written without touching updatedAt, which is what "inactive" is read
+  // from. The count starts again after any activity.
+  // =====================================================
+
+  @Prop({ type: Date, default: null })
+  inactivityReminderSentAt?: Date | null;
+
+  @Prop({ type: Number, default: 0 })
+  inactivityReminderCount?: number;
 
   @Prop({
     type: Types.ObjectId,

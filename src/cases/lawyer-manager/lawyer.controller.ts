@@ -8,6 +8,8 @@ import {
   Post,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -24,6 +26,9 @@ import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 
 import { LawyerService } from './lawyer.service';
 import { LawyerCaseGuard } from './lawyer-case.guard';
+import { LawyerAction, LawyerActionGuard } from './lawyer-action.guard';
+import { LawyerProfileService, MAX_MY_PHOTO_BYTES } from './lawyer-profile.service';
+import { ChangeMyPasswordDto, UpdateMyLawyerProfileDto } from './dto/update-my-lawyer-profile.dto';
 
 import { CreateNoteDto } from '../case-manager/dto/create-note.dto';
 import { CreateVersionDto } from '../case-manager/dto/create-version.dto';
@@ -34,6 +39,7 @@ import { CreateVersionDto } from '../case-manager/dto/create-version.dto';
 export class LawyerController {
   constructor(
     private readonly lawyerService: LawyerService,
+    private readonly lawyerProfile: LawyerProfileService,
   ) {}
 
   private ensureUser(req: any) {
@@ -332,6 +338,83 @@ export class LawyerController {
   }
 
   // =====================================================
+  // MY ASSIGNMENTS (dashboard, Active Cases, Archived Cases)
+  // =====================================================
+
+  @Get('assignments')
+  async assignments(
+    @Req() req,
+    @Query('scope') scope?: string,
+  ) {
+    const user = this.ensureUser(req);
+
+    return this.lawyerService.assignments(
+      user.id,
+      scope === 'archived' ? 'archived' : 'active',
+    );
+  }
+
+  // ----- The signed-in lawyer's own profile (lawyer portal profile window) -----
+
+  @Get('me/profile')
+  async myProfile(
+    @Req() req,
+  ) {
+    const user = this.ensureUser(req);
+
+    return this.lawyerProfile.profile(
+      user.id,
+    );
+  }
+
+  @Patch('me/profile')
+  async updateMyProfile(
+    @Req() req,
+    @Body() body: UpdateMyLawyerProfileDto,
+  ) {
+    const user = this.ensureUser(req);
+    return this.lawyerProfile.updateMine(user.id, body);
+  }
+
+  @Post('me/password')
+  async changeMyPassword(
+    @Req() req,
+    @Body() body: ChangeMyPasswordDto,
+  ) {
+    const user = this.ensureUser(req);
+    return this.lawyerProfile.changePassword(user.id, body);
+  }
+
+  @Post('me/photo')
+  @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: MAX_MY_PHOTO_BYTES } }))
+  async setMyPhoto(
+    @Req() req,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    const user = this.ensureUser(req);
+    return this.lawyerProfile.setPhoto(user.id, file);
+  }
+
+  @Get('me/photo')
+  async getMyPhoto(
+    @Req() req,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    const user = this.ensureUser(req);
+    const photo = await this.lawyerProfile.getPhoto(user.id);
+    res.set({ 'Content-Type': photo.mimeType, 'Cache-Control': 'private, no-store' });
+    return new StreamableFile(photo.buffer);
+  }
+
+  @Delete('me/photo')
+  async removeMyPhoto(
+    @Req() req,
+  ) {
+    const user = this.ensureUser(req);
+    return this.lawyerProfile.removePhoto(user.id);
+  }
+
+  // =====================================================
   // CASE
   // =====================================================
 
@@ -358,6 +441,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/review-complete')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('review')
   async reviewComplete(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -367,6 +452,7 @@ export class LawyerController {
     return this.lawyerService.reviewComplete(
       caseId,
       user.id,
+      req.lawyerSides,
     );
   }
 
@@ -375,6 +461,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/request-ila')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('request-ila')
   async requestILA(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -388,6 +476,8 @@ export class LawyerController {
   }
 
   @Post(':caseId/p1-ila')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('p1-ila')
   @UseInterceptors(
     FileInterceptor('file'),
   )
@@ -406,6 +496,8 @@ export class LawyerController {
   }
 
   @Post(':caseId/p2-ila')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('p2-ila')
   @UseInterceptors(
     FileInterceptor('file'),
   )
@@ -437,6 +529,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/p1-signoff')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('p1-signoff')
   async p1Signoff(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -450,6 +544,8 @@ export class LawyerController {
   }
 
   @Post(':caseId/p2-signoff')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('p2-signoff')
   async p2Signoff(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -467,6 +563,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/p1-confirmation')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('p1-confirmation')
   @UseInterceptors(
     FileInterceptor('file'),
   )
@@ -485,6 +583,8 @@ export class LawyerController {
   }
 
   @Post(':caseId/p2-confirmation')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('p2-confirmation')
   @UseInterceptors(
     FileInterceptor('file'),
   )
@@ -516,6 +616,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/complete')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('complete')
   async completeCase(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -533,6 +635,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/documents')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('casework')
   @UseInterceptors(
     FileInterceptor('file'),
   )
@@ -560,6 +664,8 @@ export class LawyerController {
   }
 
   @Delete(':caseId/documents/:documentId')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('casework')
   async deleteDocument(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -579,6 +685,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/notes')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('casework')
   async addNote(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -603,6 +711,8 @@ export class LawyerController {
   }
 
   @Delete(':caseId/notes/:noteId')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('casework')
   async deleteNote(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -622,6 +732,8 @@ export class LawyerController {
   // =====================================================
 
   @Post(':caseId/versions')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('casework')
   async createVersion(
     @Req() req,
     @Param('caseId') caseId: string,
@@ -690,6 +802,8 @@ export class LawyerController {
   }
 
   @Post(':caseId/agreements')
+  @UseGuards(LawyerActionGuard)
+  @LawyerAction('casework')
   @UseInterceptors(
     FileInterceptor('file'),
   )

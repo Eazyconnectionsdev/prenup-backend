@@ -3,6 +3,7 @@
 import {
   Injectable,
   BadRequestException,
+  ConflictException,
   NotFoundException,
 } from '@nestjs/common';
 
@@ -16,11 +17,13 @@ import {
   AuditModule as AuditModuleName,
 } from '../../common/audit-log/enum/audit-action.enum';
 
-import { Case, CaseWorkflowStatus, MutualApprovalStatus } from '../schemas/case.schema';
+import { Case, CaseWorkflowStatus, MutualApprovalStatus, PartnerReviewStatus } from '../schemas/case.schema';
 import { Lawyer } from '../schemas/lawyer.schema';
 
 import { ReturnDraftDto } from './dto/return-draft.dto';
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
+import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
+import { caseLawyerIds } from '../case-access.util';
 import { CreateNoteDto } from './dto/create-note.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
@@ -125,7 +128,8 @@ export class CaseManagerService {
       caseId: entry.caseId,
       action: entry.action,
       userId: entry.userId,
-      userRole: 'case_manager',
+      // Left to the audit service, which takes the signed-in user's real role
+      // (an admin acting on a case is not a case manager).
       stage: entry.stage,
       notes: entry.notes,
       changedFields: entry.changedFields,
@@ -422,8 +426,11 @@ export class CaseManagerService {
       .populate('owner')
       .populate('invitedUser')
       .populate('assignedCaseManager')
-      .populate('assignedLawyerP1')
-      .populate('assignedLawyerP2');
+      .populate({ path: 'assignedLawyerP1', populate: { path: 'company', select: 'name website email phone' } })
+      .populate({ path: 'assignedLawyerP2', populate: { path: 'company', select: 'name website email phone' } })
+      // The solicitor each partner chose (the current flow), with their firm.
+      .populate({ path: 'preQuestionnaireUser1.selectedLawyer', populate: { path: 'company', select: 'name website email phone' } })
+      .populate({ path: 'preQuestionnaireUser2.selectedLawyer', populate: { path: 'company', select: 'name website email phone' } });
 
     if (!caseDoc) {
       throw new NotFoundException('Case not found');
@@ -466,36 +473,121 @@ export class CaseManagerService {
       );
     }
 
-    caseDoc.workflowStatus =
-      CaseWorkflowStatus.DRAFT;
+    // A note for each partner; an older screen's single reason goes to both.
+    const shared = (dto.reason ?? '').trim();
+    const p1Note = (dto.p1Note ?? '').trim() || shared;
+    const p2Note = (dto.p2Note ?? '').trim() || shared;
+    if (p1Note.length < 5 && p2Note.length < 5) {
+      throw new BadRequestException(
+        'Write a note (at least 5 characters) for at least one partner explaining what needs to change.',
+      );
+    }
 
-    caseDoc.cmApproved = false;
-    caseDoc.cmApprovedAt = null;
-    caseDoc.cmApprovedBy = null;
+    const nameOf = (u: any, fallback: string) =>
+      [u?.firstName, u?.lastName].filter(Boolean).join(' ').trim() || fallback;
+    const p1Name = nameOf(caseDoc.owner, 'Partner 1');
+    const p2Name = nameOf(caseDoc.invitedUser, 'Partner 2');
+    // One text for the timeline, audit log and staff screens.
+    const reason = [
+      p1Note && `${p1Name} (Partner 1): ${p1Note}`,
+      p2Note && `${p2Name} (Partner 2): ${p2Note}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
-    caseDoc.cmReturnReason =
-      dto.reason;
+    // Handing the case over locked the couple's sections and recorded both
+    // final-review approvals. Returning it reopens all of that, so the couple
+    // can make the changes and hand it back the usual way: the owner sends the
+    // joint section for review again and the partner approves it.
+    const plain: any = caseDoc.toObject();
+    const status: any = { ...(plain.status ?? {}) };
+    for (const name of ['myInformation', 'partnerInformation', 'jointInformation']) {
+      if (status[name]) {
+        status[name] = { ...status[name], locked: false, lockedBy: null, lockedAt: null };
+      }
+    }
+    if (status.jointInformation) {
+      status.jointInformation = {
+        ...status.jointInformation,
+        submitted: false,
+        submittedBy: null,
+        submittedAt: null,
+      };
+    }
+    const approval: any = { ...(plain.approval ?? {}) };
+    Object.assign(approval, {
+      user1Approved: false,
+      user1ApprovedAt: null,
+      user2Approved: false,
+      user2ApprovedAt: null,
+      p1ReviewStatus: PartnerReviewStatus.IN_PROGRESS,
+      p2ReviewStatus: PartnerReviewStatus.IN_PROGRESS,
+      mutualApprovalAndSnapshot: MutualApprovalStatus.PENDING,
+      mutualApprovalCompletedAt: null,
+      caseManagerApproved: false,
+      caseManagerApprovedAt: null,
+      disapprovedBy: null,
+      disapprovalReason: null,
+      reviewTimeline: [
+        ...(approval.reviewTimeline ?? []),
+        {
+          action: 'Case Manager — Returned for Changes',
+          actor: Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : null,
+          actorRole: 'SYSTEM',
+          p1Status: PartnerReviewStatus.IN_PROGRESS,
+          p2Status: PartnerReviewStatus.IN_PROGRESS,
+          mutualStatus: MutualApprovalStatus.PENDING,
+          timestamp: new Date(),
+          notes: reason,
+        },
+      ],
+    });
 
-    await caseDoc.save();
+    // Once only, like approval: a double click must not return the case
+    // twice (and email the couple twice).
+    const claimed = await this.caseModel.findOneAndUpdate(
+      {
+        _id: caseDoc._id,
+        workflowStatus: CaseWorkflowStatus.COUPLE_SUBMITTED,
+      },
+      {
+        $set: {
+          workflowStatus: CaseWorkflowStatus.DRAFT,
+          fullyLocked: false,
+          cmApproved: false,
+          cmApprovedAt: null,
+          cmApprovedBy: null,
+          cmReturnReason: reason,
+          cmReturnNotes: { p1: p1Note, p2: p2Note },
+          status,
+          approval,
+        },
+      },
+      { new: true },
+    );
+    if (!claimed) {
+      throw new ConflictException(
+        'This case is no longer with the case manager for review.',
+      );
+    }
 
     await this.createTimelineEntry(
       caseId,
       userId,
       'RETURN_TO_DRAFT',
-      dto.reason,
+      reason,
     );
 
     await this.createAuditLog(
       caseId,
       userId,
       'RETURN_TO_DRAFT',
-      dto.reason,
+      reason,
     );
 
-    await this.mailService.sendCaseReturnedToDraft(
-      caseDoc,
-      dto.reason,
-    );
+    await this.mailService
+      .sendCaseReturnedToDraft(caseDoc, { p1: p1Note, p2: p2Note }, userId)
+      .catch(() => null);
 
     return {
       success: true,
@@ -524,32 +616,82 @@ export class CaseManagerService {
       );
     }
 
+    // The case manager approves on each partner's confirmation document, so
+    // both must be on file (POST p1-confirmation / p2-confirmation) first.
+    const missing = [
+      !caseDoc.p1Confirmed ? 'Partner 1' : null,
+      !caseDoc.p2Confirmed ? 'Partner 2' : null,
+    ].filter(Boolean);
+    if (missing.length) {
+      throw new BadRequestException(
+        `Upload the confirmation document for ${missing.join(' and ')} before approving the case.`,
+      );
+    }
+
+    // The route guard (CmActionGuard 'review') has already checked the case is
+    // with this case manager. Approval also hands the solicitors the case
+    // manager's agreement draft, so there must be one: carry the couple's
+    // approved version over if the manager has not generated their own.
+    await this.agreementService.ensureCmStageInitialized(caseId, userId);
+    let { canInitialize } =
+      await this.agreementService.getLawyerStageReadiness(caseId);
+    if (!canInitialize) {
+      // Neither a case manager draft nor the couple's version to carry over:
+      // draft one from the questionnaire answers now, rather than making the
+      // case manager press a separate button first.
+      await this.agreementService
+        .cmGenerateDocument(caseId, userId)
+        .catch(() => null);
+      ({ canInitialize } =
+        await this.agreementService.getLawyerStageReadiness(caseId));
+    }
+    if (!canInitialize) {
+      throw new BadRequestException(
+        "Generate the case manager's agreement draft before approving the case.",
+      );
+    }
+
     const now = new Date();
     const actorId = Types.ObjectId.isValid(userId)
       ? new Types.ObjectId(userId)
       : null;
 
-    caseDoc.workflowStatus =
-      CaseWorkflowStatus.CM_APPROVED;
-
-    // Record the approval itself, not just the stage. returnToDraft clears
-    // these three, so approve is what has to set them -- and the couple's
+    // Approve once only. The stage change is claimed in one atomic update, so
+    // a double click, two tabs or two case managers cannot each approve (and
+    // each send the couple an approval email): only the first finds the case
+    // still with the case manager.
+    //
+    // Recorded here: the approval itself, not just the stage. returnToDraft
+    // clears these, so approve is what has to set them -- and the couple's
     // dashboard and sidebar open their independent-legal-advice steps off
     // approval.caseManagerApproved.
-    caseDoc.cmApproved = true;
-    caseDoc.cmApprovedAt = now;
-    caseDoc.cmApprovedBy = actorId;
-    caseDoc.cmReturnReason = null;
-
-    const approval: any =
-      (caseDoc as any).approval ?? {};
+    const approval: any = { ...((caseDoc.toObject() as any).approval ?? {}) };
     approval.caseManagerApproved = true;
     approval.caseManagerApprovedAt = now;
     approval.approvedBy = actorId;
-    (caseDoc as any).approval = approval;
-    caseDoc.markModified('approval');
 
-    await caseDoc.save();
+    const claimed = await this.caseModel.findOneAndUpdate(
+      {
+        _id: caseDoc._id,
+        workflowStatus: CaseWorkflowStatus.COUPLE_SUBMITTED,
+        cmApproved: { $ne: true },
+      },
+      {
+        $set: {
+          workflowStatus: CaseWorkflowStatus.CM_APPROVED,
+          cmApproved: true,
+          cmApprovedAt: now,
+          cmApprovedBy: actorId,
+          cmReturnReason: null,
+          cmReturnNotes: null,
+          approval,
+        },
+      },
+      { new: true },
+    );
+    if (!claimed) {
+      throw new ConflictException('This case has already been approved.');
+    }
 
     // Approval freezes the CM draft as what the solicitors work from: carry it
     // into the lawyer stage now, so check-out has a baseline waiting for it.
@@ -581,9 +723,11 @@ export class CaseManagerService {
       'CM_APPROVED',
     );
 
-    await this.mailService.sendCaseApproved(
-      caseDoc,
-    );
+    // The approval is saved by now; a mail problem must not report it as
+    // failed (the case manager would only be refused on trying again).
+    await this.mailService
+      .sendCaseApproved(caseDoc, { comments: dto?.comments ?? null, actorId: userId })
+      .catch(() => null);
 
     return {
       success: true,
@@ -622,6 +766,13 @@ export class CaseManagerService {
     file: any,
     userId: string,
   ) {
+    // The confirmation is the document: without one there is nothing to
+    // record, and approval depends on this flag.
+    if (!file) {
+      throw new BadRequestException(
+        'Choose the confirmation document to upload.',
+      );
+    }
 
     const c =
       await this.caseModel.findById(
@@ -633,6 +784,10 @@ export class CaseManagerService {
         'Case not found',
       );
     }
+
+    // Kept with the case documents, like the other files the case manager
+    // attaches (it used to be discarded, and only the flag set).
+    await this.uploadDocument(caseId, file, userId);
 
     c.p1Confirmed = true;
 
@@ -658,6 +813,13 @@ export class CaseManagerService {
     file: any,
     userId: string,
   ) {
+    // The confirmation is the document: without one there is nothing to
+    // record, and approval depends on this flag.
+    if (!file) {
+      throw new BadRequestException(
+        'Choose the confirmation document to upload.',
+      );
+    }
 
     const c =
       await this.caseModel.findById(
@@ -670,19 +832,18 @@ export class CaseManagerService {
       );
     }
 
+    // Kept with the case documents, like the other files the case manager
+    // attaches (it used to be discarded, and only the flag set).
+    await this.uploadDocument(caseId, file, userId);
+
     c.p2Confirmed = true;
 
     c.p2ConfirmedAt =
       new Date();
 
-    if (
-      c.p1Confirmed &&
-      c.p2Confirmed
-    ) {
-      c.workflowStatus =
-        CaseWorkflowStatus.LAWYER_REVIEW_COMPLETED;
-    }
-
+    // Uploaded by the case manager during their review: it records the
+    // partner's confirmation only and does not move the case on (it used to
+    // jump straight to LAWYER_REVIEW_COMPLETED, before any lawyer was chosen).
     await c.save();
 
     this.recordAudit({
@@ -768,8 +929,110 @@ export class CaseManagerService {
   // LAWYER ASSIGNMENT
   // ====================================================
 
+  /** Lawyers a case manager can pick from (taking cases), with their firm. */
   async availableLawyers(caseId: string) {
-    return this.lawyerModel.find();
+    return this.lawyerModel
+      .find({ status: { $nin: ['unavailable', 'archived'] } })
+      .select('name firstName middleName lastName jobTitle company status')
+      .populate('company', 'name')
+      .sort({ firstName: 1, lastName: 1, name: 1 })
+      .lean();
+  }
+
+  /**
+   * Replace one partner's lawyer. Only that side starts again: its lawyer
+   * review, ILA, sign-off and final confirmation are cleared, and a case that
+   * had moved past the legal review goes back to Legal Review. The other
+   * partner's lawyer and progress are left as they are.
+   */
+  async reassignLawyer(caseId: string, dto: ReassignLawyerDto, userId: string) {
+    const caseDoc = await this.caseModel.findById(caseId);
+    if (!caseDoc) throw new NotFoundException('Case not found');
+
+    const n = dto.side === 'P1' ? 1 : 2;
+    const other = dto.side === 'P1' ? 'p2' : 'p1';
+    const current = caseLawyerIds(caseDoc as any);
+    const before = dto.side === 'P1' ? current.p1 : current.p2;
+
+    if (before && before === dto.lawyerId) {
+      throw new BadRequestException('This lawyer is already acting for this partner.');
+    }
+    if (current[other] && current[other] === dto.lawyerId) {
+      throw new BadRequestException(
+        "This lawyer acts for the other partner. Each partner needs their own, independent lawyer.",
+      );
+    }
+    const lawyer: any = await this.lawyerModel.findById(dto.lawyerId).lean();
+    if (!lawyer) throw new BadRequestException('Lawyer not found');
+    if (lawyer.status === 'unavailable' || lawyer.status === 'archived') {
+      throw new BadRequestException('This lawyer is not taking cases at the moment.');
+    }
+    const previous: any = before ? await this.lawyerModel.findById(before).lean() : null;
+
+    const lawyerObjId = new Types.ObjectId(dto.lawyerId);
+    const p = `p${n}`;
+    const set: Record<string, any> = {
+      [`preQuestionnaireUser${n}.selectedLawyer`]: lawyerObjId,
+      [`assignedLawyerP${n}`]: lawyerObjId,
+      [`${p}LawyerApproved`]: false,
+      [`${p}LawyerApprovedAt`]: null,
+      [`${p}ILACompleted`]: false,
+      [`${p}ILACompletedAt`]: null,
+      [`${p}ILAFile`]: null,
+      [`${p}LawyerSigned`]: false,
+      [`${p}LawyerSignedAt`]: null,
+      [`finalP${n}Confirmed`]: false,
+      [`finalP${n}ConfirmedAt`]: null,
+      lawyerReviewCompleted: false,
+      lawyerReviewCompletedAt: null,
+    };
+    const PAST_REVIEW = [
+      CaseWorkflowStatus.LAWYER_REVIEW_COMPLETED,
+      CaseWorkflowStatus.LAWYER_ILA_PENDING,
+      CaseWorkflowStatus.LAWYER_SIGNOFF_COMPLETE,
+      CaseWorkflowStatus.LAWYER_CLIENT_CONFIRMATION,
+    ] as string[];
+    const oldStatus = caseDoc.workflowStatus as string;
+    if (PAST_REVIEW.includes(oldStatus)) set.workflowStatus = CaseWorkflowStatus.LAWYER_REVIEW;
+
+    const updated = await this.caseModel.findOneAndUpdate(
+      { _id: caseDoc._id, workflowStatus: oldStatus },
+      { $set: set },
+      { new: true },
+    );
+    if (!updated) {
+      throw new BadRequestException('The case changed while you were doing this. Please reload and try again.');
+    }
+
+    // The outgoing lawyer may hold the agreement check-out.
+    if (previous) {
+      const ids = [previous._id, previous.user, previous.userId].filter(Boolean).map(String);
+      await this.agreementService.releaseLockHeldBy(caseId, ids);
+    }
+
+    const nameOf = (l: any) =>
+      l ? [l.firstName, l.lastName].filter(Boolean).join(' ').trim() || l.name || l.email || String(l._id) : 'none';
+    const note = `Partner ${n}'s lawyer changed from ${nameOf(previous)} to ${nameOf(lawyer)}` +
+      (dto.reason?.trim() ? ` — ${dto.reason.trim()}` : '');
+
+    this.recordAudit({
+      caseId,
+      userId,
+      action: AuditAction.LAWYERS_ASSIGNED,
+      stage: 'Lawyer reassigned',
+      notes: note,
+      changedFields: {
+        // By name, so the trail reads without looking the ids up.
+        [`Partner ${n} lawyer`]: {
+          old: previous ? nameOf(previous) : 'Unassigned',
+          new: nameOf(lawyer),
+        },
+        ...(set.workflowStatus ? { workflowStatus: { old: oldStatus, new: set.workflowStatus } } : {}),
+      },
+    });
+    await this.createTimelineEntry(caseId, userId, 'LAWYER_REASSIGNED', note);
+
+    return updated;
   }
 
   async assignLawyers(

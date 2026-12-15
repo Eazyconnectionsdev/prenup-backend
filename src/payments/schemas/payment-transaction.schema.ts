@@ -123,6 +123,12 @@ export class PaymentTransaction {
   @Prop({ type: Date, default: null })
   refundedAt?: Date | null;
 
+  // When the customer was emailed about this row (payment confirmation, or
+  // payment failed). Claimed atomically so a webhook and the return page
+  // finishing the same checkout send one email, not two.
+  @Prop({ type: Date, default: null })
+  customerNotifiedAt?: Date | null;
+
   // Date the row's current status happened; used for date filters
   @Prop({ type: Date, default: () => new Date(), index: true })
   occurredAt!: Date;

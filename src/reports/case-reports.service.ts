@@ -7,7 +7,7 @@ import { Model, Types } from 'mongoose';
 import { userDisplayName } from '../common/request-context';
 import { CaseStatusHistory } from '../tracking/schemas/tracking.schemas';
 import { assignedLawyerFilter, caseLawyerIds } from '../cases/case-access.util';
-import { SERVICE_GROUP_LABELS, serviceGroupOf, WORKFLOW_ORDER, workflowLabel } from '../tracking/labels';
+import { REPORT_STATUSES, SERVICE_GROUP_LABELS, serviceGroupOf, WORKFLOW_ORDER, workflowLabel } from '../tracking/labels';
 import {
   dateMatch,
   daysBetween,
@@ -215,7 +215,7 @@ export class CaseReportsService {
       caseManagers: cms.map((u: any) => ({ id: String(u._id), name: userDisplayName(u), email: u.email, active: u.active !== false })),
       firms: firms.map((c: any) => ({ id: String(c._id), name: c.name })),
       staff: staff.map((u: any) => ({ id: String(u._id), name: userDisplayName(u), email: u.email, role: u.role })),
-      statuses: WORKFLOW_ORDER.map((s) => ({ value: s, label: workflowLabel(s) })),
+      statuses: REPORT_STATUSES.map((s) => ({ value: s, label: workflowLabel(s) })),
       serviceTypes: Object.entries(SERVICE_GROUP_LABELS).map(([value, label]) => ({ value, label })),
     };
   }
@@ -229,7 +229,9 @@ export class CaseReportsService {
     ]);
     const counts = new Map(rows.map((r) => [r._id ?? 'NOT_PAID', r.count]));
     const total = rows.reduce((s, r) => s + r.count, 0);
-    const statuses = f.statuses.length ? WORKFLOW_ORDER.filter((s) => f.statuses.includes(s)) : WORKFLOW_ORDER;
+    const statuses = f.statuses.length
+      ? WORKFLOW_ORDER.filter((s) => f.statuses.includes(s))
+      : WORKFLOW_ORDER.filter((s) => REPORT_STATUSES.includes(s) || (counts.get(s) ?? 0) > 0);
     return {
       total,
       rows: statuses.map((s) => {

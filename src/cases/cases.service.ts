@@ -7,10 +7,11 @@ import {
   ForbiddenException,
   OnModuleInit,
   Logger,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import crypto from 'crypto';
-import { Model, Types } from 'mongoose';
+import { Error as MongooseError, Model, Types } from 'mongoose';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AUDIT_EVENT } from '../common/audit-log/events/audit.event';
@@ -43,13 +44,23 @@ import {
   PartnerInviteStatus,
   PartnerLinkConflictOutcome,
 } from './schemas/partner_invite.schema';
-import { MailService } from '../mail/mail.service';
+import { MailService, CLIENT_PATHS } from '../mail/mail.service';
+import { formatEmailDate } from '../mail/templates/template-utils';
 import { InvitePartnerDto } from '../cases/dto/Invite-partner.dto';
 import { PartnerInviteService } from './partner-invite.service';
 import { AgreementService } from '../agreement/agreement.service';
 import { generateCaseNumber } from '../utils/case-number.util';
-import { canViewCase } from './case-access.util';
+import { canViewCase, caseLawyerIds } from './case-access.util';
+import {
+  assertNoOtherPaidCase,
+  claimInitialPayment,
+  establishCaseRoles,
+  otherPersonOf,
+  releasePaymentClaim,
+  setAsideDuplicateDrafts,
+} from './case-roles';
 import { buildCaseStageStatus } from './case-stage-status';
+import { applyCeremonyTiming } from './ceremony-timing';
 import {
   PAYMENT_CURRENCY,
   chosenAgreementType,
@@ -122,6 +133,77 @@ export class CasesService {
       changedFields: entry.changedFields,
     });
   }
+  /**
+   * A partner's account history, written to the case trail when they first
+   * join the case: when they registered and, if done yet, when their email
+   * was verified. Both come before Partner 1 has a case, so this is the first
+   * place they can be recorded (the entries carry the real dates).
+   */
+  private async recordAccountHistory(
+    caseId: Types.ObjectId | string,
+    userId: Types.ObjectId | string,
+    side: 'Partner 1' | 'Partner 2',
+  ) {
+    try {
+      const u: any = await this.userModel
+        .findById(userId)
+        .select('firstName lastName email createdAt emailVerified emailVerifiedAt')
+        .lean();
+      if (!u) return;
+      const name = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.email;
+      const base = {
+        caseId,
+        userId,
+        module: AuditModuleName.AUTH,
+        entityType: 'User',
+        entityId: u._id,
+        stage: 'Account',
+      };
+      this.recordAudit({
+        ...base,
+        action: AuditAction.REGISTERED,
+        notes: `${side} registered: ${name} (${u.email})${u.createdAt ? ` on ${formatEmailDate(u.createdAt)}` : ''}`,
+      });
+      if (u.emailVerified) {
+        this.recordAudit({
+          ...base,
+          action: AuditAction.EMAIL_VERIFIED,
+          notes: `${side} email verified: ${u.email}${u.emailVerifiedAt ? ` on ${formatEmailDate(u.emailVerifiedAt)}` : ''}`,
+        });
+      }
+    } catch {
+      // Only history; never stops the case being created or joined.
+    }
+  }
+
+  /**
+   * A client verified their email after joining a case (an invited partner
+   * who changed the address): recorded on that case's trail.
+   */
+  async recordEmailVerified(userId: string) {
+    try {
+      const u: any = await this.userModel.findById(userId).select('email inviteCaseId').lean();
+      if (!u?.inviteCaseId) return;
+      const c: any = await this.caseModel.findById(u.inviteCaseId).select('owner invitedUser').lean();
+      if (!c) return;
+      const side =
+        String(c.owner) === String(userId) ? 'Partner 1' : String(c.invitedUser) === String(userId) ? 'Partner 2' : null;
+      if (!side) return;
+      this.recordAudit({
+        caseId: c._id,
+        userId,
+        action: AuditAction.EMAIL_VERIFIED,
+        module: AuditModuleName.AUTH,
+        entityType: 'User',
+        entityId: u._id,
+        stage: 'Account',
+        notes: `${side} email verified: ${u.email}`,
+      });
+    } catch {
+      // Only history.
+    }
+  }
+
   private isPrivilegedRole(role?: string): boolean {
     return role === 'superadmin' || role === 'admin' || role === 'case_manager';
   }
@@ -384,6 +466,7 @@ export class CasesService {
 
     try {
       const created = await this.create(userId, title, id);
+      await this.recordAccountHistory(created._id, userId, 'Partner 1');
       this.recordAudit({
         caseId: created._id,
         userId,
@@ -753,6 +836,7 @@ export class CasesService {
       ownCaseIds: own.map((o) => o._id),
       exceptCaseId: c._id,
     });
+    await this.recordAccountHistory(c._id, userId, 'Partner 2');
     await this.audit(c._id, userId, 'PARTNER_LINKED', 'Existing account linked as partner', {
       newValue: { partnerId: user._id },
     });
@@ -804,6 +888,17 @@ export class CasesService {
   }
 
   private async staffEmailsFor(c: CaseDocument): Promise<string[]> {
+    // A case with a case manager: that case manager only.
+    if (c.assignedCaseManager) {
+      const cm = await this.userModel
+        .findOne({ _id: c.assignedCaseManager, active: { $ne: false } })
+        .select('email')
+        .lean()
+        .exec();
+      if ((cm as any)?.email) return [(cm as any).email];
+    }
+
+    // No (active) case manager: the configured list plus the admins.
     const emails = new Set<string>();
     (this.config.get<string>('CASE_MANAGER_EMAILS') || '')
       .split(',')
@@ -811,13 +906,8 @@ export class CasesService {
       .filter(Boolean)
       .forEach((e) => emails.add(e));
 
-    const ids = c.assignedCaseManager ? [c.assignedCaseManager] : [];
     const staff = await this.userModel
-      .find(
-        ids.length
-          ? { _id: { $in: ids } }
-          : { role: { $in: ['admin', 'superadmin'] } },
-      )
+      .find({ role: { $in: ['admin', 'superadmin'] }, active: { $ne: false } })
       .select('email')
       .lean()
       .exec();
@@ -946,6 +1036,11 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
 
     const price = priceFor(agreementType)!;
 
+    // Only one initial payment per couple: claim the case and both people
+    // before anything is charged (a second attempt gets a 409 instead).
+    const roleModels = { caseModel: this.caseModel, userModel: this.userModel };
+    await claimInitialPayment(roleModels, String(c._id), String(userId));
+
     const digits = dto.cardNumber.replace(/\D/g, '');
     const last4 = digits.slice(-4);
     const brand = this.cardBrand(digits);
@@ -986,7 +1081,28 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       paidBy: new Types.ObjectId(userId),
     } as any;
 
-    await c.save();
+    // The payer is Partner 1 from now on (case-roles.ts). The audit trail
+    // records who that is (and any swap) from the case save itself
+    // (MAIN_APPLICANT_DESIGNATED, case-tracking.plugin.ts).
+    try {
+      await establishCaseRoles(roleModels, c, String(userId));
+      await c.save();
+    } catch (err) {
+      await releasePaymentClaim(roleModels, String(c._id));
+      throw err;
+    }
+    await releasePaymentClaim(roleModels, String(c._id));
+    const setAside = await setAsideDuplicateDrafts(roleModels, c);
+    if (setAside) {
+      this.recordAudit({
+        caseId: c._id,
+        userId,
+        action: AuditAction.UPDATED,
+        module: AuditModuleName.PAYMENT,
+        stage: 'Registration and payment',
+        notes: `${setAside} duplicate unpaid draft(s) for this couple set aside`,
+      });
+    }
 
     // The dashboard and the profile read this flag off the user, so the payer
     // is marked as having paid as well.
@@ -1024,6 +1140,27 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
         ')',
       changedFields,
     });
+
+    // EM-004: payment confirmation and receipt, to the payer's account email.
+    // The payment is saved; a mail problem must not report it as failed.
+    try {
+      const payer = await this.userModel
+        .findById(userId)
+        .select('email firstName')
+        .lean()
+        .exec();
+      if ((payer as any)?.email) {
+        await this.mailService.sendPaymentConfirmed((payer as any).email, {
+          firstName: (payer as any).firstName,
+          paymentId: reference,
+          amount: formatGbp(price.amount),
+          paidAt: (c.payment as any)?.paidAt ?? new Date(),
+          serviceName: price.name,
+        });
+      }
+    } catch (err) {
+      console.error(`Failed to send the payment confirmation for case ${c.caseNumber ?? c._id}`, err);
+    }
 
     return {
       paid: true,
@@ -1093,13 +1230,23 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       throw new NotFoundException('Case not found');
     }
 
+    // Staff marking a case paid: nobody in the couple paid, so the
+    // provisional owner becomes Partner 1 (case-roles.ts).
+    const roleModels = { caseModel: this.caseModel, userModel: this.userModel };
+    if (!c.paymentCompleted) {
+      const other = await otherPersonOf(roleModels, c, String(c.owner));
+      await assertNoOtherPaidCase(roleModels, String(c._id), [String(c.owner), other ?? '']);
+    }
+
     const previousStatus = c.paymentStatus;
     c.paymentCompleted = true;
     c.paymentStatus = PaymentStatus.COMPLETED;
 
     c.workflowStatus = CaseWorkflowStatus.DRAFT;
 
+    await establishCaseRoles(roleModels, c, null);
     await c.save();
+    await setAsideDuplicateDrafts(roleModels, c);
 
     this.recordAudit({
       caseId: c._id,
@@ -1183,6 +1330,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       throw new BadRequestException('This case already has a partner');
     }
 
+    await this.recordAccountHistory(saved._id, userId, 'Partner 2');
     this.recordAudit({
       caseId: saved._id,
       userId,
@@ -1203,8 +1351,8 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       const ownerEmail = (populated?.owner as any)?.email;
       const ownerName = (populated?.owner as any)?.firstName || 'there';
       const partnerName = (populated?.invitedUser as any)?.firstName || 'Your partner';
-      const appUrl = this.config.get('APP_SERVER_URL') || this.config.get('APP_BASE_URL') || '';
-      const dashboardUrl = `${appUrl}/dashboard`;
+      // APP_SERVER_URL is the API; links go to the site.
+      const dashboardUrl = this.mailService.appUrl(CLIENT_PATHS.dashboard);
 
       if (ownerEmail) {
         await this.mailService.sendPartnerJoinedNotification(ownerEmail, ownerName, partnerName, dashboardUrl);
@@ -1222,7 +1370,8 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     }
     const c = await this.caseModel.findById(caseId).lean().exec();
     if (!c) throw new NotFoundException('Case not found');
-    if (c.owner?.toString() !== userId.toString()) {
+    // Both partners may read it (either can choose the service before payment).
+    if (c.owner?.toString() !== userId.toString() && c.invitedUser?.toString() !== userId.toString()) {
       throw new ForbiddenException('Forbidden');
     }
     return {
@@ -1232,6 +1381,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       // the first.
       agreementType: c.agreementType ?? null,
       pendingAgreementType: c.onboarding?.pendingAgreementType ?? null,
+      // Either partner may pay until the case is paid for.
       paid: !!c.paymentCompleted || c.paymentStatus === PaymentStatus.COMPLETED,
       completedAt: c.onboarding?.completedAt ?? null,
     };
@@ -1247,13 +1397,16 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     }
     const c = await this.caseModel.findById(caseId);
     if (!c) throw new NotFoundException('Case not found');
-    if (c.owner?.toString() !== userId.toString()) {
-      throw new ForbiddenException('Only the case owner can complete onboarding');
+    // Before payment either partner may choose the service (whoever pays
+    // becomes Partner 1); once paid, only Partner 1 can change it.
+    const isOwner = c.owner?.toString() === userId.toString();
+    const isPartner = c.invitedUser?.toString() === userId.toString();
+    const paid = !!c.paymentCompleted || c.paymentStatus === PaymentStatus.COMPLETED;
+    if (!isOwner && !(isPartner && !paid)) {
+      throw new ForbiddenException('Only Partner 1 can change the service once the case is paid for');
     }
 
     // Once the case is paid for, the service it bought is the service it has.
-    const paid =
-      !!c.paymentCompleted || c.paymentStatus === PaymentStatus.COMPLETED;
     if (paid && c.agreementType && c.agreementType !== dto.agreementType) {
       throw new BadRequestException(
         'This case has been paid for, so its service can no longer be changed',
@@ -1370,7 +1523,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     // person signs in and accepts; they are never asked to register again or
     // to delete anything.
     const inviteeEmail = dto.email.trim().toLowerCase();
-    const owner = await this.userModel.findById(c.owner).select('email');
+    const owner = await this.userModel.findById(c.owner).select('email firstName lastName');
     if (owner?.email === inviteeEmail) {
       throw new BadRequestException("You can't invite yourself");
     }
@@ -1446,9 +1599,25 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     const inviteUrl = existingAccount
       ? `${baseUrl}/accept-invite?${new URLSearchParams({ caseId: c._id.toString(), token }).toString()}`
       : `${baseUrl}/register-partner?${params.toString()}`;
-    await this.mailService.sendInvite(dto.email, inviteUrl, {
-      existingAccount: !!existingAccount,
-    });
+    try {
+      await this.mailService.sendInvite(dto.email, inviteUrl, {
+        existingAccount: !!existingAccount,
+        inviterName:
+          [owner?.firstName, owner?.lastName].filter(Boolean).join(' ').trim() || undefined,
+        partnerName: dto.firstName || undefined,
+        personalMessage: dto.personalMessage || undefined,
+        targetWeddingDate: dto.targetWeddingDate
+          ? formatEmailDate(dto.targetWeddingDate) || undefined
+          : undefined,
+      });
+    } catch (err) {
+      // The invitation itself is saved; say so instead of a bare 500, so the
+      // applicant knows to send it again.
+      console.error(`Invite email to ${dto.email} for case ${c.caseNumber ?? c._id} failed`, err);
+      throw new ServiceUnavailableException(
+        'The invitation was saved, but the email could not be sent. Please try sending it again.',
+      );
+    }
 
     this.recordAudit({
       caseId: c._id,
@@ -1628,6 +1797,15 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     }
 
     const { section, field } = config;
+
+    // The planned ceremony date decides whether the standard online process
+    // can continue: inside 28 days the couple cannot save it themselves, and
+    // 29-35 days needs the risk acknowledgement. The status is stored with the
+    // answers so staff can see and prioritise it.
+    if (field === 'personalInformation') {
+      data = applyCeremonyTiming(data ?? {}, isPrivileged);
+    }
+
     (c as any)[section] = (c as any)[section] || {};
     (c as any)[section][field] = data;
     c.markModified(section);
@@ -1664,7 +1842,25 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       }
     }
 
-    await c.save();
+    try {
+      await c.save();
+    } catch (err) {
+      // An answer the schema refuses (an unknown answer code, a blank choice)
+      // is for the person saving to fix: say which, rather than a bare 500.
+      if (err instanceof MongooseError.ValidationError) {
+        const prefix = `${section}.${field}.`;
+        const reasons = Object.entries(err.errors).map(([path, e]: [string, any]) => {
+          const where = path.startsWith(prefix) ? path.slice(prefix.length) : path;
+          if (e?.kind !== 'enum') return e?.message ?? `${where} is not valid.`;
+          const value = e.value === '' || e.value == null ? 'blank' : `"${e.value}"`;
+          return `${where} cannot be ${value}.`;
+        });
+        throw new BadRequestException(
+          `This form could not be saved: ${reasons.join(' ')}`,
+        );
+      }
+      throw err;
+    }
 
     this.recordAudit({
       caseId: c._id,
@@ -1828,32 +2024,43 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     c.markModified('approval');
     await c.save();
 
-    // Trigger Handshake review emails
+    // Mutual review emails. A first submission and a resubmission after
+    // "Make Changes" read differently; both carry the sender's note.
     try {
       const populated = await this.caseModel.findById(c._id).populate('owner invitedUser').lean().exec();
-      const appUrl = this.config.get('APP_SERVER_URL') || this.config.get('APP_BASE_URL') || '';
       const caseIdDisplay = (c as any).caseNumber || c._id.toString();
-      const reviewUrl = `${appUrl}/dashboard/review-approval`;
-      const caseUrl = `${appUrl}/dashboard`;
+      // APP_SERVER_URL is the API; links go to the site.
+      const reviewUrl = this.mailService.appUrl(CLIENT_PATHS.finalReview);
+      const caseUrl = this.mailService.appUrl(CLIENT_PATHS.dashboard);
 
       const submitter = isOwner ? populated?.owner : populated?.invitedUser;
       const reviewer = isOwner ? populated?.invitedUser : populated?.owner;
 
-      const submitterName = (submitter as any)?.firstName || 'Your Partner';
+      const submitterName = (submitter as any)?.firstName || 'Your partner';
       const reviewerName = (reviewer as any)?.firstName || 'there';
       const reviewerEmail = (reviewer as any)?.email;
       const submitterEmail = (submitter as any)?.email;
+      const notes = trimmedMessage || null;
 
-      // 1. Notify Reviewer that forms are ready for review & approval
-      if (reviewerEmail) {
-        await this.mailService.sendHandshakeReviewRequest(reviewerEmail, reviewerName, submitterName, caseIdDisplay, reviewUrl);
-      }
-      // 2. Notify Submitter that forms are now pending partner review
-      if (submitterEmail) {
-        await this.mailService.sendSubmissionPendingPartner(submitterEmail, submitterName, reviewerName, caseIdDisplay, caseUrl);
+      if (sentBackByMe) {
+        // Corrected questionnaire resubmitted.
+        if (reviewerEmail) {
+          await this.mailService.sendPartnerMadeChanges(reviewerEmail, reviewerName, submitterName, caseIdDisplay, reviewUrl, notes);
+        }
+        if (submitterEmail) {
+          await this.mailService.sendUpdatedFormsSubmitted(submitterEmail, submitterName, reviewerName, caseIdDisplay, caseUrl, notes);
+        }
+      } else {
+        // Submit to the partner for review.
+        if (reviewerEmail) {
+          await this.mailService.sendHandshakeReviewRequest(reviewerEmail, reviewerName, submitterName, caseIdDisplay, reviewUrl, notes);
+        }
+        if (submitterEmail) {
+          await this.mailService.sendSubmissionPendingPartner(submitterEmail, submitterName, reviewerName, caseIdDisplay, caseUrl, notes);
+        }
       }
     } catch (err) {
-      console.error('Failed to send handshake review emails', err);
+      console.error('Failed to send mutual review emails', err);
     }
 
     this.recordAudit({
@@ -2020,18 +2227,14 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
   // The handshake closing is a stage of its own: the couple's sections lock
   // and the case passes to a case manager.
   if (movedToCaseManager) {
+    // The stage move itself (to Couple Submitted) is recorded separately, with
+    // its previous and new values, by the case history hook.
     this.recordAudit({
       caseId: c._id,
       userId: actorId,
-      action: AuditAction.STATUS_CHANGED,
+      action: AuditAction.APPROVED,
       stage: 'Mutual approval',
-      notes: 'Both partners confirmed; case sent to a case manager',
-      changedFields: {
-        workflowStatus: {
-          old: CaseWorkflowStatus.DRAFT,
-          new: CaseWorkflowStatus.COUPLE_SUBMITTED,
-        },
-      },
+      notes: 'Mutual agreement confirmed by both partners; case sent to a case manager',
     });
   }
 
@@ -2109,25 +2312,33 @@ async rejectCaseByUser(
   c.markModified('approval');
   await c.save();
 
-  // Notify other partner that updates are requested
+  // Corrections requested: the partner who sent the information is told the
+  // reviewer is making changes. "Make Changes" hands editing to the reviewer,
+  // so the note about what changed comes with the resubmission
+  // (submitJointInformationForReview); a reason given here is included.
   try {
     const populated = await this.caseModel.findById(c._id).populate('owner invitedUser').lean().exec();
-    const appUrl = this.config.get('APP_SERVER_URL') || this.config.get('APP_BASE_URL') || '';
     const caseIdDisplay = (c as any).caseNumber || c._id.toString();
-    const editUrl = `${appUrl}/dashboard/joint-liabilities-debts`;
 
     const rejector = isOwner ? populated?.owner : populated?.invitedUser;
     const recipient = isOwner ? populated?.invitedUser : populated?.owner;
 
-    const rejectorName = (rejector as any)?.firstName || 'Your Partner';
+    const rejectorName = (rejector as any)?.firstName || 'Your partner';
     const recipientName = (recipient as any)?.firstName || 'there';
     const recipientEmail = (recipient as any)?.email;
 
     if (recipientEmail) {
-      await this.mailService.sendPartnerChangesRequested(recipientEmail, recipientName, rejectorName, caseIdDisplay, reason, editUrl);
+      await this.mailService.sendPartnerMakingChanges(
+        recipientEmail,
+        recipientName,
+        rejectorName,
+        caseIdDisplay,
+        this.mailService.appUrl(CLIENT_PATHS.dashboard),
+        reason,
+      );
     }
   } catch (err) {
-    console.error('Failed to send partner changes requested email', err);
+    console.error('Failed to send partner making changes email', err);
   }
 
   this.recordAudit({
@@ -2216,7 +2427,7 @@ async rejectCaseByUser(
   /**
    * The independent-legal-advice stage opens only once both partners have
    * confirmed the agreement and the case manager has approved it — the same
-   * moment `approveCaseByManager` moves the case to LAWYERS_ASSIGNED.
+   * moment the case manager approves it (status CM_APPROVED).
    */
   private assertPreLawyerStageOpen(c: CaseDocument) {
     const a: any = c.approval ?? {};
@@ -2301,112 +2512,30 @@ async rejectCaseByUser(
 
     await c.save();
 
-    // reload populated doc for email resolution
-    const populated = await this.caseModel
-      .findById(c._id)
-      .populate('owner invitedUser')
-      .exec();
-
-    // local resolver (does not require other service helpers)
-    const resolveEmailLocal = (ref: any, fallback?: string): string | null => {
-      try {
-        if (!ref && fallback) return fallback;
-        if (!ref) return null;
-        if (typeof ref === 'string') {
-          if (ref.includes('@')) return ref.trim();
-          return null;
-        }
-        if (typeof ref === 'object') {
-          const maybe = (ref as any).email;
-          if (typeof maybe === 'string' && maybe.trim()) return maybe.trim();
-
-          if (
-            (ref as any).invitedEmail &&
-            typeof (ref as any).invitedEmail === 'string' &&
-            (ref as any).invitedEmail.includes('@')
-          )
-            return (ref as any).invitedEmail.trim();
-        }
-        return null;
-      } catch (err) {
-        return fallback ?? null;
+    // EM-011 / EM-012: the partner who submitted is thanked and asked to
+    // select their lawyer (or told their part is done if they already have).
+    // Only that partner: the other one is not emailed about it.
+    try {
+      const me = await this.userModel
+        .findById(actorId)
+        .select('email firstName')
+        .lean()
+        .exec();
+      const myEmail = (me as any)?.email;
+      if (myEmail) {
+        const chosen = entry.selectedLawyer
+          ? await this.lawyerModel.findById(entry.selectedLawyer).select('name').lean().exec()
+          : null;
+        await this.mailService.sendPreLawyerQuestionnaireCompleted(myEmail, {
+          firstName: (me as any)?.firstName,
+          caseId: c.caseNumber ?? String(c._id),
+          chosenLawyer: (chosen as any)?.name ?? null,
+        });
       }
-    };
-
-    // formatting helpers
-    const personName = (ref: any, fallback?: string) => {
-      if (!ref) return fallback ?? 'Participant';
-      return (
-        ref.fullName ||
-        ref.name ||
-        (ref.firstName || ref.lastName
-          ? `${ref.firstName ?? ''} ${ref.lastName ?? ''}`.trim()
-          : ref.email || fallback || 'Participant')
-      );
-    };
-
-    const ownerName = personName(populated?.owner, 'Owner');
-    const invitedName = personName(populated?.invitedUser ?? 'Invited user');
-
-    const taskStatus = (done: boolean) => (done ? 'COMPLETED' : 'PENDING');
-    const taskLines = [
-      `Task 1 - ${ownerName} Pre-Lawyer Questionnaire\n\nStatus: ${taskStatus(!!(c.preQuestionnaireUser1 && c.preQuestionnaireUser1.submitted))}`,
-      `Task 2 - ${ownerName} Lawyer Selection\n\nStatus: ${taskStatus(!!(c.preQuestionnaireUser1 && c.preQuestionnaireUser1.selectedLawyer))}`,
-      `Task 3 - ${invitedName} Pre-Lawyer Questionnaire\n\nStatus: ${taskStatus(!!(c.preQuestionnaireUser2 && c.preQuestionnaireUser2.submitted))}`,
-      `Task 4 - ${invitedName} Lawyer Selection\n\nStatus: ${taskStatus(!!(c.preQuestionnaireUser2 && c.preQuestionnaireUser2.selectedLawyer))}`,
-    ];
-
-    const actorDisplayName = isOwner ? ownerName : invitedName;
-    const subject = `Agreement update — case ${c.caseNumber ?? c._id}`;
-    const bodyText = `Hello!
-
-${actorDisplayName} has completed the pre-lawyer questionnaire.
-
-Thank you for completing all steps. You will be connected with your lawyers within 15 minutes.
-
-${taskLines.join('\n\n')}`;
-
-    // resolve recipient emails (owner and invited). use ?? undefined to avoid null
-    const ownerEmail = resolveEmailLocal(populated?.owner);
-    const invitedEmail = resolveEmailLocal(
-      populated?.invitedUser,
-      populated?.invitedEmail ?? undefined,
-    );
-
-    const recipients = Array.from(
-      new Set([ownerEmail, invitedEmail].filter(Boolean) as string[]),
-    );
-
-    if (recipients.length === 0) {
-      console.warn(
-        `No recipient emails resolved for case ${c.caseNumber ?? c._id} after pre-questionnaire submission`,
-      );
-    } else {
-      await Promise.all(
-        recipients.map(async (r) => {
-          try {
-            if (typeof (this.mailService as any).sendMail === 'function') {
-              await (this.mailService as any).sendMail(r, subject, bodyText);
-            } else if (
-              typeof (this.mailService as any).sendRaw === 'function'
-            ) {
-              await (this.mailService as any).sendRaw({
-                to: r,
-                subject,
-                text: bodyText,
-              });
-            } else {
-              console.warn(
-                'mailService send methods not available; skipping email send',
-              );
-            }
-          } catch (err) {
-            console.error(
-              `Failed to send pre-questionnaire notification to ${r} for case ${c.caseNumber ?? c._id}`,
-              err,
-            );
-          }
-        }),
+    } catch (err) {
+      console.error(
+        `Failed to send the pre-lawyer questionnaire email for case ${c.caseNumber ?? c._id}`,
+        err,
       );
     }
 
@@ -2417,35 +2546,21 @@ ${taskLines.join('\n\n')}`;
     const p2Submitted = !!(
       c.preQuestionnaireUser2 && c.preQuestionnaireUser2.submitted
     );
-    // Bug 5 fix: when both partners finish the pre-questionnaire the case
-    // was already in LAWYERS_ASSIGNED; advance it to PRE_LAWYER_COMPLETED.
-    if (p1Submitted && p2Submitted) {
+    // The pre-lawyer stage is complete only when both partners have submitted
+    // the questionnaire AND each has chosen a solicitor; until then the case
+    // stays where it is (Lawyer Assignment Pending on the CM dashboard).
+    // Choosing the last solicitor completes it too (selectLawyerForCase).
+    if (p1Submitted && p2Submitted && this.bothSolicitorsChosen(c)) {
       c.workflowStatus = CaseWorkflowStatus.PRE_LAWYER_COMPLETED;
       await c.save();
 
-      // notify both users using mailService helper (it internally resolves emails)
-      try {
-        if (
-          typeof (this.mailService as any).sendFirstPhaseCompletedForCase ===
-          'function'
-        ) {
-          await (this.mailService as any).sendFirstPhaseCompletedForCase(
-            populated,
-          );
-        }
-      } catch (err) {
-        console.error(
-          `Failed to send first-phase completed email for case ${c.caseNumber ?? c._id}`,
-          err,
-        );
-      }
+      // EM-010: both partners are told the stage is done (each with the
+      // name of their own lawyer).
+      await this.notifyCoupleBothLawyersChosen(c);
 
-      // notify case managers (keep original behavior)
-      try {
-        await this.notifyCaseManagersOfNewCmCase(c);
-      } catch (err) {
-        console.error(`Failed to notify case managers for case ${c.caseNumber ?? c._id}`, err);
-      }
+      // Tell the case manager the case is ready for the lawyer stage (this
+      // used to resend the "new case in review" email to every case manager).
+      await this.notifyCaseManagerPreLawyerCompleted(c);
     }
 
     this.recordAudit({
@@ -2466,6 +2581,35 @@ ${taskLines.join('\n\n')}`;
    * advice. Each party must instruct their own solicitor, so the two slots
    * cannot hold the same lawyer.
    */
+  /**
+   * EM-010: both pre-lawyer questionnaires are in and both lawyers chosen.
+   * Each partner is told the name of their own lawyer.
+   */
+  private async notifyCoupleBothLawyersChosen(c: CaseDocument) {
+    try {
+      const { p1, p2 } = caseLawyerIds(c);
+      const lawyers = await this.lawyerModel
+        .find({ _id: { $in: [p1, p2].filter(Boolean) } })
+        .select('name')
+        .lean()
+        .exec();
+      const nameOf = (id: any) =>
+        id ? (lawyers.find((l: any) => String(l._id) === String(id)) as any)?.name ?? null : null;
+      await this.mailService.sendFirstPhaseCompletedForCase(c, { p1: nameOf(p1), p2: nameOf(p2) });
+    } catch (err) {
+      console.error(
+        `Failed to send the lawyers chosen email for case ${c.caseNumber ?? c._id}`,
+        err,
+      );
+    }
+  }
+
+  /** Has each partner chosen their own solicitor (or had one assigned)? */
+  private bothSolicitorsChosen(c: any): boolean {
+    const { p1, p2 } = caseLawyerIds(c);
+    return Boolean(p1 && p2);
+  }
+
   async selectLawyerForCase(
     caseId: string,
     actorId: string,
@@ -2517,7 +2661,47 @@ ${taskLines.join('\n\n')}`;
     entry.selectedAt = new Date();
     c.markModified(slot);
 
+    // Last piece of the pre-lawyer stage: both questionnaires were already in.
+    const advanced =
+      Boolean(c.preQuestionnaireUser1?.submitted && c.preQuestionnaireUser2?.submitted) &&
+      this.bothSolicitorsChosen(c) &&
+      c.workflowStatus !== CaseWorkflowStatus.PRE_LAWYER_COMPLETED;
+    if (advanced) c.workflowStatus = CaseWorkflowStatus.PRE_LAWYER_COMPLETED;
+
     await c.save();
+
+    // A new choice: the lawyer gets the case notes, the partner who chose a
+    // confirmation, and the other partner a short note. Choosing the same
+    // lawyer again sends nothing.
+    if (previousLawyer !== lawyerId) {
+      try {
+        const chosen = await this.lawyerModel
+          .findById(lawyerId)
+          .populate('company', 'name')
+          .lean()
+          .exec();
+        const side = slot === 'preQuestionnaireUser1' ? 'P1' : 'P2';
+        const ids = caseLawyerIds(c);
+        await this.mailService.sendLawyerSelected(c, {
+          side,
+          lawyer: (chosen ?? lawyer) as any,
+          questionnaireDone: !!entry.submitted,
+          otherHasChosen: Boolean(side === 'P1' ? ids.p2 : ids.p1),
+          service: priceFor(c.agreementType)?.name ?? null,
+        });
+      } catch (err) {
+        console.error(
+          `Failed to send the lawyer selected emails for case ${c.caseNumber ?? c._id}`,
+          err,
+        );
+      }
+    }
+
+    // Same notice the questionnaire submit sends when it completes the stage.
+    if (advanced) {
+      await this.notifyCoupleBothLawyersChosen(c);
+      await this.notifyCaseManagerPreLawyerCompleted(c);
+    }
 
     this.recordAudit({
       caseId: c._id,
@@ -2682,11 +2866,11 @@ ${taskLines.join('\n\n')}`;
       await Promise.all([
         note(
           partner?.email,
-          `Hi ${partner?.firstName || 'there'},\n\nYou have been removed from case ${caseLabel}. Your account has not been deleted. You can sign in at any time to start your own matter or accept a new invitation.\n\nLets Prenup`,
+          `Hi ${partner?.firstName || 'there'},\n\nYou have been removed from case ${caseLabel}. Your account has not been deleted. You can sign in at any time to start your own matter or accept a new invitation.\n\nLet's Prenup`,
         ),
         note(
           owner?.email,
-          `Hi ${owner?.firstName || 'there'},\n\nYour partner has been removed from case ${caseLabel}.${returnedToDraft ? ' The case has been returned to Draft so it can be completed again with a new partner.' : ''} You can now invite a partner again from your dashboard.\n\nLets Prenup`,
+          `Hi ${owner?.firstName || 'there'},\n\nYour partner has been removed from case ${caseLabel}.${returnedToDraft ? ' The case has been returned to Draft so it can be completed again with a new partner.' : ''} You can now invite a partner again from your dashboard.\n\nLet's Prenup`,
         ),
       ]);
     }
@@ -2981,7 +3165,7 @@ ${taskLines.join('\n\n')}`;
         .sendMail(
           owner.email,
           `Update to case ${caseLabel}`,
-          `Hi ${owner.firstName || 'there'},\n\nOur team removed the account linked to your partner invitation (${originalEmail}).${inviteSent ? ` A fresh invitation has been sent to ${invitee?.email}, so your partner can register and join your case.` : ' You can invite your partner again from your dashboard.'}\n\nLets Prenup`,
+          `Hi ${owner.firstName || 'there'},\n\nOur team removed the account linked to your partner invitation (${originalEmail}).${inviteSent ? ` A fresh invitation has been sent to ${invitee?.email}, so your partner can register and join your case.` : ' You can invite your partner again from your dashboard.'}\n\nLet's Prenup`,
         )
         .catch((err) => console.error('Failed to notify the owner about the account deletion', err));
     }
@@ -3046,7 +3230,9 @@ ${taskLines.join('\n\n')}`;
       approval.user2Approved &&
       approval.caseManagerApproved
     ) {
-      c.workflowStatus = CaseWorkflowStatus.LAWYERS_ASSIGNED;
+      // Same status the case manager portal sets (CaseManagerService.approveCase);
+      // no lawyer is chosen yet at this point, so not LAWYERS_ASSIGNED.
+      c.workflowStatus = CaseWorkflowStatus.CM_APPROVED;
       c.fullyLocked = true;
       await c.save();
 
@@ -3109,19 +3295,9 @@ ${taskLines.join('\n\n')}`;
 
     if (!managerId || managerId === 'unassign') {
       (c as any).assignedCaseManager = null;
+      // Recorded in the audit trail, previous and new manager by name, by the
+      // case history hook.
       await c.save();
-      this.recordAudit({
-        caseId: c._id,
-        userId: actorId,
-        action: AuditAction.UPDATED,
-        module: AuditModuleName.CASE_MANAGER,
-        stage: 'Case manager assignment',
-        userRole: actorRole,
-        notes: 'Case manager unassigned',
-        changedFields: {
-          assignedCaseManager: { old: previousManager, new: null },
-        },
-      });
       return c;
     }
 
@@ -3130,9 +3306,10 @@ ${taskLines.join('\n\n')}`;
 
     (c as any).assignedCaseManager = new Types.ObjectId(managerId);
 
-    if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.DRAFT) {
-      c.workflowStatus = CaseWorkflowStatus.COUPLE_SUBMITTED;
-    }
+    // Assigning a case manager never moves the case on. A case reaches the
+    // case manager (COUPLE_SUBMITTED) only when both partners have completed
+    // their information and approved the final review (approveCaseByUser);
+    // until then the manager can be assigned but cannot act on it.
     await c.save();
 
     // Carry the couple's approved version into the CM stage, so the manager
@@ -3140,66 +3317,39 @@ ${taskLines.join('\n\n')}`;
     // reassignment, and when the couple have not approved a version yet.
     await this.agreementService.ensureCmStageInitialized(caseId, actorId);
 
-    this.recordAudit({
-      caseId: c._id,
-      userId: actorId,
-      action: AuditAction.UPDATED,
-      module: AuditModuleName.CASE_MANAGER,
-      stage: 'Case manager assignment',
-      userRole: actorRole,
-      notes: 'Case manager assigned',
-      changedFields: {
-        assignedCaseManager: { old: previousManager, new: managerId },
-      },
-    });
+    // The (re)assignment is in the audit trail already: the case history
+    // hook records it, previous and new manager by name.
 
     const populated = await this.caseModel
       .findById(c._id)
       .populate('assignedCaseManager owner invitedUser')
       .exec();
     const cmObj = (populated as any).assignedCaseManager;
+
+    // The newly assigned case manager is told, unless they picked the case
+    // themselves. From here on, case-manager emails for this case go to them
+    // only (MailService.caseManagerRecipientsFor).
+    if (managerId !== previousManager && String(managerId) !== String(actorId)) {
+      await this.mailService
+        .sendCaseAssignedToCaseManager(populated, actorId)
+        .catch((err) => console.error('Failed to email the assigned case manager', err));
+    }
+
+    // Users have firstName/lastName, not name.
+    const cmName = cmObj
+      ? [cmObj.firstName, cmObj.lastName].filter(Boolean).join(' ').trim()
+      : '';
     const cmDetails = {
-      name: cmObj && cmObj.name ? cmObj.name : 'Case Manager',
+      name: cmName || 'Case Manager',
       email: cmObj && cmObj.email ? cmObj.email : null,
       phone: cmObj && cmObj.phone ? cmObj.phone : null,
     };
-    const recipients: { email: string; name?: string }[] = [];
-    const ownerObj = (populated as any).owner;
-    const invitedObj = (populated as any).invitedUser;
-    if (ownerObj && typeof ownerObj === 'object' && ownerObj.email)
-      recipients.push({ email: ownerObj.email, name: ownerObj.name });
-    if (invitedObj && typeof invitedObj === 'object' && invitedObj.email)
-      recipients.push({ email: invitedObj.email, name: invitedObj.name });
-    if (c.invitedEmail && !invitedObj)
-      recipients.push({ email: c.invitedEmail });
-    const uniqueRecipients = Array.from(
-      new Map(recipients.map((r) => [r.email, r])).values(),
-    );
-    const subject = `Your case ${c.caseNumber ?? c._id} has been assigned a Case Manager`;
-    const body = `Hello,
-
-Your case (${c.caseNumber ?? c._id}) has been assigned to a Case Manager.
-
-Case Manager details:
-Name: ${cmDetails.name}
-${cmDetails.email ? `Email: ${cmDetails.email}\n` : ''}
-${cmDetails.phone ? `Phone: ${cmDetails.phone}\n` : ''}
-
-Please expect contact from them shortly.
-
-
-Regards,
-Lets Prenup
-`;
-    if (
-      uniqueRecipients.length > 0 &&
-      typeof (this.mailService as any).sendMail === 'function'
-    ) {
-      for (const to of uniqueRecipients) {
-        try {
-          await (this.mailService as any).sendMail(to.email, subject, body);
-        } catch (e) {}
-      }
+    // EM-008: the couple are told who their case manager is, when the case
+    // manager changes (assigning the same one again sends nothing).
+    if (managerId !== previousManager) {
+      await this.mailService
+        .sendCaseAssignedNotification(populated, cmDetails)
+        .catch((err) => console.error('Failed to email the couple about their case manager', err));
     }
     return c;
   }
@@ -3216,19 +3366,8 @@ Lets Prenup
     if (!['CM', 'PAID', 'LAWYER'].includes(normalized))
       throw new BadRequestException('Invalid status');
 
-    // Each branch below saves and returns on its own, so the move is recorded
-    // here, once, as soon as it is known to be a valid one.
-    this.recordAudit({
-      caseId: c._id,
-      userId: actorId,
-      action: AuditAction.STATUS_CHANGED,
-      module: AuditModuleName.CASE_MANAGER,
-      stage: 'Workflow status',
-      notes: `Case moved to ${normalized}`,
-      changedFields: {
-        workflowStatus: { old: c.workflowStatus ?? null, new: normalized },
-      },
-    });
+    // The move is recorded in the audit trail by the case history hook when
+    // the case is saved, with the real previous and new stage.
     if (normalized === 'CM') {
       c.workflowStatus = CaseWorkflowStatus.COUPLE_SUBMITTED;
       if (!c.assignedCaseManager)
@@ -3292,39 +3431,25 @@ Lets Prenup
     }
     return c;
   }
+  // The case entered Case Manager Review. With no case manager assigned,
+  // every case manager is emailed; once one is assigned, only that one is
+  // (MailService.caseManagerRecipientsFor, which also falls back to
+  // CASE_MANAGER_EMAILS when the database has no case managers).
   private async notifyCaseManagersOfNewCmCase(c: CaseDocument) {
     try {
-      if (
-        this.mailService &&
-        typeof (this.mailService as any).sendCaseManagerIntimation ===
-          'function'
-      ) {
-        await (this.mailService as any).sendCaseManagerIntimation(c);
-        return;
-      }
-    } catch (e) {}
-    const env = this.config.get('CASE_MANAGER_EMAILS') || '';
-    const emails = (env as string)
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const subject = `New case ready for Case Manager — ${c.caseNumber ?? c._id}`;
-    const body = `A case has reached the Case Manager stage.
+      await this.mailService.sendCaseManagerIntimation(c);
+    } catch (err) {
+      console.error(`Failed to notify case managers for case ${c.caseNumber ?? c._id}`, err);
+    }
+  }
 
-Case: ${c.caseNumber ?? c._id}
-Title: ${(c as any).title ?? 'N/A'}
-
-Please login to the platform to review and manage this case.
-`;
-    if (
-      emails.length > 0 &&
-      typeof (this.mailService as any).sendMail === 'function'
-    ) {
-      for (const to of emails) {
-        try {
-          await (this.mailService as any).sendMail(to, subject, body);
-        } catch (e) {}
-      }
+  // Both questionnaires are in and both solicitors chosen: the case is ready
+  // for the lawyer stage. Same routing as above.
+  private async notifyCaseManagerPreLawyerCompleted(c: CaseDocument) {
+    try {
+      await this.mailService.sendPreLawyerCompletedToCaseManager(c);
+    } catch (err) {
+      console.error(`Failed to notify the case manager that case ${c.caseNumber ?? c._id} finished the pre-lawyer stage`, err);
     }
   }
   private async notifyUsersToCompletePreLawyer(c: CaseDocument) {
@@ -3391,7 +3516,7 @@ Your case ${c.caseNumber ?? c._id} has been moved to 'Paid' by the Case Manager.
 Please login to the platform and edit your pre-lawyer questionnaire and required steps.
 
 Regards,
-Lets Prenup
+Let's Prenup
 `;
     if (
       uniqueRecipients.length > 0 &&

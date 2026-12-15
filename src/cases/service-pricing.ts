@@ -48,6 +48,18 @@ export const SERVICE_PRICING: Record<AgreementTypeId, ServicePrice> = {
       'For couples living together without marrying, including drafting and independent legal advice.',
     amount: 399,
   },
+  'cohabitation-living': {
+    name: 'Cohabitation Agreement (Already Living Together)',
+    description:
+      'For couples who already live together without marrying, including drafting and independent legal advice.',
+    amount: 399,
+  },
+  'cohabitation-planning': {
+    name: 'Cohabitation Agreement (Planning to Live Together)',
+    description:
+      'For couples planning to live together without marrying, including drafting and independent legal advice.',
+    amount: 399,
+  },
   // Not a service that can be paid for: the couple has not chosen yet, so the
   // payment screen sends them back to choose first.
   'help-choose': {

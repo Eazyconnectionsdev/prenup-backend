@@ -10,6 +10,7 @@ import {
   Document,
   Types,
 } from 'mongoose';
+import { appendOnlyPlugin } from '../../tracking/append-only.plugin';
 
 export type CaseAuditLogDocument =
   CaseAuditLog & Document;
@@ -56,3 +57,6 @@ export const CaseAuditLogSchema =
   SchemaFactory.createForClass(
     CaseAuditLog,
   );
+
+// Audit entries are written once and never edited or deleted.
+CaseAuditLogSchema.plugin(appendOnlyPlugin);

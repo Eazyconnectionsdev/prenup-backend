@@ -30,8 +30,12 @@ export class PaymentsController {
   // Starts Stripe Checkout; the client redirects to the returned url.
   @UseGuards(JwtAuthGuard)
   @Post('cases/:caseId/checkout')
-  checkout(@Req() req: any, @Param('caseId') caseId: string) {
-    return this.payments.createCheckout(caseId, req.user);
+  checkout(
+    @Req() req: any,
+    @Param('caseId') caseId: string,
+    @Body('returnPath') returnPath?: string,
+  ) {
+    return this.payments.createCheckout(caseId, req.user, returnPath);
   }
 
   // The Stripe return page confirms the session here.

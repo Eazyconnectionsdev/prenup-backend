@@ -74,6 +74,8 @@ export class AuthService {
       lastName,
       // Never trust client-supplied role / endUserType on public signup.
       role: 'end_user',
+      // Provisional label for the screens only. Registering does not make
+      // anyone Partner 1: the first successful payment does (case-roles.ts).
       endUserType: 'user1',
       phone: phone?.trim(),
       marketingConsent: !!marketingConsent,
@@ -114,8 +116,10 @@ export class AuthService {
 
     // attempt to send OTP email (don't fail registration if emailing fails)
     try {
+      // EM-001: the welcome email carries the code.
       await this.mailService.sendVerificationOtp(user.email, otp, {
         expiresAt: expires,
+        firstName: user.firstName,
       });
     } catch (err) {
       // log and continue; user can resend OTP
@@ -146,6 +150,8 @@ export class AuthService {
 
     await this.usersService.markEmailVerified(user._id.toString());
     await this.usersService.clearEmailVerificationOtp(user._id.toString());
+    // On the case trail too, when the client is already on a case.
+    void this.casesService.recordEmailVerified(user._id.toString());
 
     // Capture login location after first successful verification (fire-and-forget)
     void this.locationService.capture(user._id.toString(), ip, 'login');
@@ -312,6 +318,9 @@ export class AuthService {
     } catch (err) {
       this.logger.error('Failed to send password-changed email', err as any);
     }
+
+    // For the Security & Access log.
+    return user;
   }
 
   /**
@@ -458,6 +467,7 @@ export class AuthService {
           lastName,
           phone: profile.phone?.trim() || partner.mobileNumber || null,
           role: 'end_user',
+          // Provisional until the case is paid; whoever pays is Partner 1.
           endUserType: 'user2',
           invitedBy: caseDoc.owner,
           inviteCaseId: caseDoc._id,
@@ -530,8 +540,23 @@ export class AuthService {
       };
     }
 
-    // The partner chose their own password on the registration form, so there
-    // is nothing to send them: a password is never put in an email.
+    // Same email as invited: the invitation link proved it, so there is no
+    // code to send. They get the welcome email instead (EM-003). Their
+    // password is never put in an email.
+    try {
+      const inviter = await this.userModel
+        .findById(caseDoc.owner)
+        .select('firstName lastName')
+        .lean()
+        .exec();
+      await this.mailService.sendPartnerWelcome(email, {
+        firstName,
+        inviterName:
+          [(inviter as any)?.firstName, (inviter as any)?.lastName].filter(Boolean).join(' ').trim() || null,
+      });
+    } catch (err) {
+      this.logger.error('Failed to send the partner welcome email', err as any);
+    }
 
     // Capture registration location for the invited partner (fire-and-forget)
     void this.locationService.capture(createdId, ip, 'registration');
@@ -571,6 +596,21 @@ export class AuthService {
   // Utilities
   //
 
+
+  /**
+   * The account a session token belongs to, even after it has expired (the
+   * signature is still checked). Only for recording a logout, never for
+   * access.
+   */
+  async sessionOwner(token?: string | null) {
+    if (!token) return null;
+    try {
+      const payload: any = this.jwtService.verify(token, { ignoreExpiration: true });
+      return payload?.id ? await this.usersService.findById(String(payload.id)) : null;
+    } catch {
+      return null;
+    }
+  }
 
   signUser(user: any): any {
     const payload = { id: user._id.toString(), role: user.role };

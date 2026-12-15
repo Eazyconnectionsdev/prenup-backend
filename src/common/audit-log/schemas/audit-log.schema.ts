@@ -9,6 +9,7 @@ import {
   Types,
 } from 'mongoose';
 import { AuditAction } from '../enum/audit-action.enum';
+import { appendOnlyPlugin } from '../../../tracking/append-only.plugin';
 
 
 export type AuditLogDocument = AuditLog & Document;
@@ -59,12 +60,14 @@ export class AuditLog {
   @Prop()
   notes?: string;
 
+  // null when nobody acted on a user's behalf (scheduled work, webhooks):
+  // shown as "System".
   @Prop({
     type: Types.ObjectId,
     ref: 'User',
-    required: true,
+    default: null,
   })
-  userId!: Types.ObjectId;
+  userId?: Types.ObjectId | null;
 
   @Prop()
   userRole?: string;
@@ -77,6 +80,10 @@ export class AuditLog {
 }
 
 export const AuditLogSchema = SchemaFactory.createForClass(AuditLog);
+
+// A case's audit trail is part of its legal record: entries are written once
+// and can never be edited or deleted through the application.
+AuditLogSchema.plugin(appendOnlyPlugin);
 
 AuditLogSchema.index({ caseId: 1, createdAt: -1 });
 AuditLogSchema.index({ module: 1, entityType: 1, entityId: 1, createdAt: -1 });

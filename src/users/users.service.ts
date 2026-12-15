@@ -181,6 +181,7 @@ export class UsersService {
     await this.userModel
       .findByIdAndUpdate(userId, {
         emailVerified: true,
+        emailVerifiedAt: new Date(),
       })
       .exec();
   }

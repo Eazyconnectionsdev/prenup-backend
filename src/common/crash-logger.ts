@@ -13,6 +13,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, readFileSync, writeFileSync, unlinkSync } from 'fs';
 import { dirname, join } from 'path';
+import { ErrorSink } from '../errors/error-sink';
 
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
@@ -84,6 +85,19 @@ function describe(value: unknown): string {
     }
   }
   return String(value);
+}
+
+function captureFatal(event: 'uncaughtException' | 'unhandledRejection', value: unknown): void {
+  const err = value instanceof Error ? value : null;
+  ErrorSink.capture({
+    kind: 'PROCESS',
+    module: event,
+    name: err?.name ?? null,
+    message: err
+      ? `${err.message}${(err as any).code ? ` (code ${(err as any).code})` : ''}`
+      : describe(value),
+    stack: err?.stack ?? null,
+  });
 }
 
 /**
@@ -173,6 +187,9 @@ export function installCrashLogging(options: CrashLoggingOptions = {}): void {
   process.on('uncaughtException', (err, origin) => {
     writeCrashLog(`uncaughtException (${origin})`, describe(err));
     console.error(`[uncaughtException] (${origin}):`, err?.stack ?? err);
+    // Also to Admin -> Internal Errors, once the app is up. Best effort: when
+    // exiting below, the write may not finish, but the crash log above has it.
+    captureFatal('uncaughtException', err);
     if (exitOnUncaught) {
       markCleanShutdown(`exiting on uncaughtException: ${err?.message ?? err}`);
       process.exit(1);
@@ -185,6 +202,7 @@ export function installCrashLogging(options: CrashLoggingOptions = {}): void {
       '[unhandledRejection] a promise rejected with no handler:',
       reason instanceof Error ? reason.stack : reason,
     );
+    captureFatal('unhandledRejection', reason);
   });
 
   let shuttingDown = false;

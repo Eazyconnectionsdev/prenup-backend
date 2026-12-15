@@ -74,6 +74,10 @@ export class User {
   @Prop({ type: Boolean, default: false })
   emailVerified?: boolean;
 
+  // When the address was verified (OTP), for the case audit trail.
+  @Prop({ type: Date, default: null })
+  emailVerifiedAt?: Date | null;
+
   @Prop({ type: String, default: null, select: false })
   emailVerificationOtp?: string | null;
 
@@ -103,6 +107,11 @@ export class User {
 
   @Prop({ type: Boolean, default: false })
   paymentDone?: boolean;
+
+  // Set while an initial payment for this person's couple is in progress
+  // ({ caseId, at }), so a second case cannot be paid for at the same time.
+  @Prop({ type: Object, default: null })
+  paymentLock?: { caseId: Types.ObjectId; at: Date } | null;
 
   @Prop({
     type: String,

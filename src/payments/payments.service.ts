@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -7,14 +8,30 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Model, Types } from 'mongoose';
 import Stripe from 'stripe';
+import { AUDIT_EVENT } from '../common/audit-log/events/audit.event';
+import { AuditAction, AuditModule } from '../common/audit-log/enum/audit-action.enum';
 import { RequestContext, userDisplayName } from '../common/request-context';
 import { Case, CaseDocument, CaseWorkflowStatus, PaymentStatus } from '../cases/schemas/case.schema';
 import { User } from '../users/schemas/user.schema';
+import {
+  assertNoOtherPaidCase,
+  CHECKOUT_SESSION_TTL_MS,
+  claimInitialPayment,
+  establishCaseRoles,
+  otherPersonOf,
+  releasePaymentClaim,
+  setAsideDuplicateDrafts,
+} from '../cases/case-roles';
 import { getNextSeq } from '../utils/case-number.util';
 import { chosenAgreementType } from '../cases/service-pricing';
-import { AGREEMENT_TYPE_LABELS, SERVICE_GROUP_LABELS, serviceGroupOf } from '../tracking/labels';
+import { MailService } from '../mail/mail.service';
+
+// Front-end pages Stripe Checkout may return to.
+const CHECKOUT_RETURN_PATHS = ['/onboarding', '/dashboard2'];
+import { AGREEMENT_TYPE_LABELS, paymentLabel, SERVICE_GROUP_LABELS, serviceGroupOf } from '../tracking/labels';
 import {
   PAID_STATUSES,
   PaymentTransaction,
@@ -45,7 +62,88 @@ export class PaymentsService {
     @InjectModel(Case.name) private readonly caseModel: Model<CaseDocument>,
     @InjectModel(User.name) private readonly userModel: Model<any>,
     @InjectModel('Counter') private readonly counterModel: Model<any>,
+    private readonly mailService: MailService,
+    private readonly eventEmitter: EventEmitter2,
   ) {}
+
+  /**
+   * One entry in the case's audit trail (its Audit Log tab). `by` is the
+   * person the entry is about (the payer, or the staff member); entries with
+   * nobody behind them (Stripe events) read as System.
+   */
+  private audit(
+    caseId: any,
+    action: AuditAction,
+    notes: string,
+    opts: {
+      by?: any;
+      /** The payer is always an applicant; staff default to their own role. */
+      payer?: boolean;
+      /** The transaction the entry is about. */
+      entityId?: any;
+      changedFields?: Record<string, { old: any; new: any }>;
+    } = {},
+  ) {
+    if (!caseId) return;
+    const by = opts.by ? String(opts.by) : '';
+    const userId = Types.ObjectId.isValid(by) ? by : null;
+    try {
+      this.eventEmitter.emit(AUDIT_EVENT, {
+        module: AuditModule.PAYMENT,
+        entityType: 'Payment',
+        entityId: opts.entityId ?? caseId,
+        caseId,
+        action,
+        userId,
+        userRole: !userId ? 'System' : opts.payer ? 'end_user' : RequestContext.get()?.user?.role,
+        stage: 'Registration and payment',
+        notes,
+        changedFields: opts.changedFields,
+      });
+    } catch (err) {
+      this.logger.error(`Could not add a payment audit entry for case ${caseId}`, err instanceof Error ? err.stack : String(err));
+    }
+  }
+
+  private serviceName(agreementType?: string | null) {
+    return (agreementType && (AGREEMENT_TYPE_LABELS as any)[agreementType]) || agreementType || 'None';
+  }
+
+  /** Which fee setting priced a service group: the pricing version of the quote. */
+  private pricingBasis(group: string) {
+    if (Number(process.env[`PAYMENT_FEE_GBP_${group}`])) return `PAYMENT_FEE_GBP_${group} setting`;
+    if (Number(process.env.PAYMENT_FEE_GBP)) return 'PAYMENT_FEE_GBP setting';
+    return 'standard fee';
+  }
+
+  /**
+   * Email the customer about a transaction once. The claim on
+   * `customerNotifiedAt` is atomic, so two callers finishing the same
+   * checkout (the webhook and the return page) send one email. A mail
+   * problem is logged; it never fails the payment.
+   */
+  private async notifyCustomerOnce(
+    tx: PaymentTransactionDocument,
+    send: (to: string, firstName: string | null) => Promise<unknown>,
+    payerId?: string | null,
+  ) {
+    try {
+      const claimed = await this.txModel.updateOne(
+        { _id: tx._id, customerNotifiedAt: null },
+        { $set: { customerNotifiedAt: new Date() } },
+      );
+      if (!claimed.modifiedCount) return;
+      const id = payerId || (tx.customerId ? String(tx.customerId) : null);
+      const user: any = id && Types.ObjectId.isValid(id)
+        ? await this.userModel.findById(id).select('email firstName').lean()
+        : null;
+      const to = user?.email || tx.customerEmail;
+      if (!to) return;
+      await send(to, user?.firstName ?? null);
+    } catch (err: any) {
+      this.logger.error(`Could not email the customer about ${tx.transactionId}: ${err?.message || err}`);
+    }
+  }
 
 
   get configured() {
@@ -142,7 +240,7 @@ export class PaymentsService {
     };
   }
 
-  async createCheckout(caseId: string, user: any) {
+  async createCheckout(caseId: string, user: any, returnPath?: string) {
     const c = await this.loadCaseFor(caseId, user);
     if (this.isPaid(c)) throw new BadRequestException('This case has already been paid for');
     // The service is only written onto the case by the payment this starts, so
@@ -154,8 +252,118 @@ export class PaymentsService {
     const stripe = this.stripe();
     const q = this.quote(agreementType);
     const payer: any = await this.userModel.findById(user.id ?? user._id).lean();
+
+    // Only one initial payment per couple: hold the case and both people for
+    // the life of the checkout, so the partner cannot open a second one. The
+    // same payer reopening checkout gets the session already open back,
+    // never a second one that could also be paid.
+    const payerId = String(user.id ?? user._id);
+    try {
+      await claimInitialPayment(this.roleModels, String(c._id), payerId);
+    } catch (err) {
+      const open = await this.openSessionOf(c, payerId, stripe);
+      if (open) return open;
+      throw err;
+    }
+    try {
+      await this.closeEarlierCheckouts(c, payerId, stripe);
+      return await this.openCheckout(c, payer, q, stripe, returnPath);
+    } catch (err) {
+      await releasePaymentClaim(this.roleModels, String(c._id));
+      throw err;
+    }
+  }
+
+  /**
+   * Before a new checkout opens, every earlier one for this couple is closed,
+   * so two can never be payable at once (one person's could otherwise still be
+   * open when the other starts theirs). An open one is expired; one already
+   * paid whose Stripe event has not arrived yet is recorded now, and the new
+   * attempt is refused.
+   */
+  private async closeEarlierCheckouts(c: any, payerId: string, stripe: any) {
+    const other = await otherPersonOf(this.roleModels, c, payerId);
+    const people = [payerId, other].filter(Boolean).map((p) => new Types.ObjectId(p as string));
+    const earlier = await this.txModel
+      .find({
+        type: TransactionType.PAYMENT,
+        status: TransactionStatus.INITIATED,
+        provider: 'stripe',
+        providerSessionId: { $ne: null },
+        $or: [{ caseId: c._id }, { createdBy: { $in: people } }],
+      })
+      .lean();
+
+    for (const tx of earlier as any[]) {
+      let session = await stripe.checkout.sessions.retrieve(tx.providerSessionId);
+      if (session.status === 'open') {
+        try {
+          session = await stripe.checkout.sessions.expire(session.id);
+        } catch {
+          // It was completed in the meantime; see how it ended.
+          session = await stripe.checkout.sessions.retrieve(tx.providerSessionId);
+        }
+      }
+      if (session.payment_status === 'paid') {
+        await this.finalizeSession(session);
+        throw new ConflictException(
+          'A payment for you or your partner has already gone through. Please refresh the page.',
+        );
+      }
+      if (session.status === 'complete') {
+        // Completed but not paid yet: a bank payment that is still clearing.
+        throw new ConflictException(
+          'A payment for you or your partner is still being processed. Please try again later.',
+        );
+      }
+      await this.txModel.updateOne(
+        { _id: tx._id, status: TransactionStatus.INITIATED },
+        {
+          $set: {
+            status: TransactionStatus.CANCELLED,
+            failureReason: 'Closed when a new checkout was opened',
+            occurredAt: new Date(),
+          },
+        },
+      );
+    }
+  }
+
+  /** The payer's own checkout for this case that is still open, if any. */
+  private async openSessionOf(c: any, payerId: string, stripe: any) {
+    const fresh: any = await this.caseModel.findById(c._id).select('paymentClaim').lean();
+    if (String(fresh?.paymentClaim?.by ?? '') !== payerId) return null;
+    const tx: any = await this.txModel
+      .findOne({
+        caseId: c._id,
+        type: TransactionType.PAYMENT,
+        status: TransactionStatus.INITIATED,
+        createdBy: new Types.ObjectId(payerId),
+      })
+      .sort({ initiatedAt: -1 })
+      .lean();
+    if (!tx?.providerSessionId) return null;
+    try {
+      const session = await stripe.checkout.sessions.retrieve(tx.providerSessionId);
+      if (session?.status === 'open' && session.url) {
+        return { url: session.url, sessionId: session.id, transactionId: tx.transactionId };
+      }
+    } catch (e) {
+      this.logger.warn(`Could not reopen checkout ${tx.providerSessionId}: ${(e as Error).message}`);
+    }
+    return null;
+  }
+
+  private get roleModels() {
+    return { caseModel: this.caseModel as any, userModel: this.userModel as any };
+  }
+
+  private async openCheckout(c: any, payer: any, q: any, stripe: any, returnPath?: string) {
     const transactionId = await this.nextId('TXN');
     const front = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/$/, '');
+    // Where Stripe sends the applicant back: only pages that run the
+    // agreement-selection flow, never an arbitrary path.
+    const back = CHECKOUT_RETURN_PATHS.includes(returnPath ?? '') ? returnPath! : '/onboarding';
 
     const tx = await this.txModel.create({
       transactionId,
@@ -199,11 +407,14 @@ export class PaymentsService {
           },
         ],
         customer_email: payer?.email || undefined,
+        // Closes before the payment claim lapses (case-roles.ts), so this
+        // page can never still be payable once the partner may start one.
+        expires_at: Math.floor((Date.now() + CHECKOUT_SESSION_TTL_MS) / 1000),
         client_reference_id: String(c._id),
         metadata,
         payment_intent_data: { metadata },
-        success_url: `${front}/onboarding?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${front}/onboarding?payment=cancelled`,
+        success_url: `${front}${back}?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+        cancel_url: `${front}${back}?payment=cancelled`,
       },
       { idempotencyKey: transactionId },
     );
@@ -212,10 +423,30 @@ export class PaymentsService {
     tx.providerReference = session.id;
     await tx.save();
 
+    const previousStatus = c.paymentStatus ?? null;
     if (c.paymentStatus !== PaymentStatus.INITIATED) {
       c.paymentStatus = PaymentStatus.INITIATED;
       await c.save();
     }
+
+    this.audit(
+      c._id,
+      AuditAction.PAYMENT_INITIATED,
+      `Price calculated: ${q.display} for ${q.serviceLabel} (pricing: ${this.pricingBasis(q.serviceGroup)}). ` +
+        `Checkout opened, transaction ${transactionId}, case ${c.caseNumber ?? c._id}`,
+      {
+        by: payer?._id,
+        payer: true,
+        entityId: tx._id,
+        changedFields: {
+          'Agreement type selected': { old: null, new: this.serviceName(q.service) },
+          Price: { old: null, new: q.display },
+          ...(previousStatus !== PaymentStatus.INITIATED
+            ? { 'Payment status': { old: paymentLabel(previousStatus), new: paymentLabel(PaymentStatus.INITIATED) } }
+            : {}),
+        },
+      },
+    );
     return { url: session.url, sessionId: session.id, transactionId };
   }
 
@@ -355,11 +586,51 @@ export class PaymentsService {
     tx.failureCode = null;
     await tx.save();
 
-    await this.markCasePaid(c, `Payment confirmed by Stripe (${tx.transactionId})`);
+    const payerId = String(tx.createdBy ?? tx.customerId ?? session.metadata?.userId ?? '') || null;
+    const before = { status: c.paymentStatus ?? null, agreementType: c.agreementType ?? null };
+    await this.markCasePaid(c, `Payment confirmed by Stripe (${tx.transactionId})`, payerId);
+
+    this.audit(
+      c._id,
+      AuditAction.PAYMENT_SUCCEEDED,
+      `Payment successful: ${formatMoney(tx.amount, tx.currency)} paid by ${tx.customerName || tx.customerEmail || 'the applicant'}` +
+        ` (transaction ${tx.transactionId}, Stripe ref ${tx.providerReference})`,
+      {
+        by: payerId,
+        payer: true,
+        entityId: tx._id,
+        changedFields: {
+          'Payment status': { old: paymentLabel(before.status), new: paymentLabel(c.paymentStatus) },
+          ...(before.agreementType !== (c.agreementType ?? null)
+            ? { 'Agreement type': { old: this.serviceName(before.agreementType), new: this.serviceName(c.agreementType) } }
+            : {}),
+        },
+      },
+    );
+
+    // EM-004: payment confirmation and receipt, to the payer.
+    const paid = tx;
+    await this.notifyCustomerOnce(
+      paid,
+      (to, firstName) =>
+        this.mailService.sendPaymentConfirmed(to, {
+          firstName,
+          paymentId: paid.transactionId,
+          amount: formatMoney(paid.amount, paid.currency),
+          paidAt: paid.paidAt,
+          serviceName: (c.agreementType && (AGREEMENT_TYPE_LABELS as any)[c.agreementType]) || null,
+        }),
+      payerId,
+    );
     return tx;
   }
 
-  private async markCasePaid(c: CaseDocument, reason: string) {
+  private async markCasePaid(c: CaseDocument, reason: string, payerId: string | null = null) {
+    if (this.isPaid(c)) {
+      // Should not happen (the claim stops a second checkout), but never let a
+      // second payment change who Partner 1 is.
+      this.logger.warn(`Case ${c.caseNumber ?? c._id} was already paid; second payment needs a refund (${reason})`);
+    }
     await this.asSystem(reason, async () => {
       this.commitChosenService(c);
       c.paymentCompleted = true;
@@ -367,8 +638,12 @@ export class PaymentsService {
       if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.NOT_PAID) {
         c.workflowStatus = CaseWorkflowStatus.DRAFT;
       }
+      // The payer is Partner 1 from now on (case-roles.ts).
+      await establishCaseRoles(this.roleModels, c, payerId);
       await c.save();
     });
+    await releasePaymentClaim(this.roleModels, String(c._id));
+    await setAsideDuplicateDrafts(this.roleModels, c);
     await this.userModel.updateOne({ _id: c.owner }, { $set: { paymentDone: true } });
   }
 
@@ -386,7 +661,15 @@ export class PaymentsService {
 
     const err = pi.last_payment_error || {};
     const now = new Date();
-    await this.txModel.create({
+    // A declined card stays on the checkout page, which shows the error and
+    // lets them try again, so a burst of declines sends one email.
+    const recentlyFailed = await this.txModel.exists({
+      caseId: c._id,
+      type: TransactionType.PAYMENT,
+      status: TransactionStatus.FAILED,
+      failedAt: { $gte: new Date(now.getTime() - 30 * 60 * 1000) },
+    });
+    const failed = await this.txModel.create({
       transactionId: await this.nextId('TXN'),
       type: TransactionType.PAYMENT,
       status: TransactionStatus.FAILED,
@@ -413,11 +696,48 @@ export class PaymentsService {
       occurredAt: now,
     });
 
+    this.audit(
+      c._id,
+      AuditAction.PAYMENT_FAILED,
+      `Payment failed: transaction ${failed.transactionId}` +
+        (failed.amount ? `, ${formatMoney(failed.amount, failed.currency)}` : '') +
+        `. Failure category: ${failed.failureCode || 'not given'}; reason: ${failed.failureReason}`,
+      {
+        by: parent?.createdBy ?? null,
+        payer: true,
+        entityId: failed._id,
+        ...(!this.isPaid(c) && c.paymentStatus !== PaymentStatus.FAILED
+          ? { changedFields: { 'Payment status': { old: paymentLabel(c.paymentStatus), new: paymentLabel(PaymentStatus.FAILED) } } }
+          : {}),
+      },
+    );
+
     if (!this.isPaid(c)) {
       await this.asSystem('Card payment failed', async () => {
         c.paymentStatus = PaymentStatus.FAILED;
         await c.save();
       });
+      // Payment failed: payment action required, to the payer.
+      if (!recentlyFailed) {
+        await this.notifyCustomerOnce(
+          failed,
+          (to, firstName) =>
+            this.mailService.sendPaymentFailed(to, {
+              firstName,
+              amount: failed.amount ? formatMoney(failed.amount, failed.currency) : null,
+              reason: failed.failureReason,
+              attemptedAt: now,
+            }),
+          parent?.createdBy ? String(parent.createdBy) : null,
+        );
+      }
+      // A declined card leaves the checkout page open for another try, so
+      // the claim stays until that page closes (expireSession). Only a
+      // checkout that is over (a bank payment that failed later) frees it,
+      // and never a claim a newer checkout has taken since.
+      if (session) {
+        await releasePaymentClaim(this.roleModels, String(c._id), undefined, parent?.initiatedAt ?? null);
+      }
     }
   }
 
@@ -432,17 +752,23 @@ export class PaymentsService {
     const caseId = session.metadata?.caseId || session.client_reference_id;
     if (!caseId || !Types.ObjectId.isValid(caseId)) return;
     const c = await this.caseModel.findById(caseId);
-    if (!c || this.isPaid(c) || c.paymentStatus !== PaymentStatus.INITIATED) return;
+    if (!c || this.isPaid(c)) return;
     const stillOpen = await this.txModel.exists({
       caseId: c._id,
       type: TransactionType.PAYMENT,
       status: TransactionStatus.INITIATED,
     });
     if (stillOpen) return;
-    await this.asSystem('Checkout expired', async () => {
-      c.paymentStatus = PaymentStatus.PENDING;
-      await c.save();
-    });
+    if (c.paymentStatus === PaymentStatus.INITIATED) {
+      await this.asSystem('Checkout expired', async () => {
+        c.paymentStatus = PaymentStatus.PENDING;
+        await c.save();
+      });
+    }
+    // Frees the claim this checkout held (also after a declined card), but
+    // never one a newer checkout has taken since this one opened.
+    const openedAt = tx?.initiatedAt ?? new Date((session.created ?? 0) * 1000 + 1000);
+    await releasePaymentClaim(this.roleModels, String(c._id), undefined, openedAt);
   }
 
   // Mirrors every refund Stripe holds for a payment, then updates the
@@ -455,6 +781,7 @@ export class PaymentsService {
     });
     if (!payment) return null;
     const list = await this.stripe().refunds.list({ payment_intent: paymentIntentId, limit: 100 });
+    const issued: PaymentTransactionDocument[] = [];
     for (const r of list.data as any[]) {
       const status =
         r.status === 'succeeded'
@@ -466,6 +793,7 @@ export class PaymentsService {
               : TransactionStatus.PENDING;
       const when = new Date((r.created || Date.now() / 1000) * 1000);
       const existing = await this.txModel.findOne({ providerRefundId: r.id });
+      const wasIssued = existing?.status === TransactionStatus.SUCCEEDED;
       const row = existing ?? new this.txModel({
         transactionId: await this.nextId('RFD'),
         type: TransactionType.REFUND,
@@ -495,11 +823,17 @@ export class PaymentsService {
       if (status === TransactionStatus.SUCCEEDED) row.refundedAt = row.refundedAt || when;
       row.occurredAt = row.refundedAt || when;
       await row.save();
+      if (status === TransactionStatus.SUCCEEDED && !wasIssued) issued.push(row);
     }
-    return this.applyRefundTotals(payment);
+    return this.applyRefundTotals(payment, issued);
   }
 
-  private async applyRefundTotals(payment: PaymentTransactionDocument) {
+  /**
+   * Totals the refunds on a payment and updates the payment and the case.
+   * `issued` are refunds that have just gone through, each recorded once in
+   * the case's audit trail.
+   */
+  private async applyRefundTotals(payment: PaymentTransactionDocument, issued: PaymentTransactionDocument[] = []) {
     const refunds = await this.txModel
       .find({ type: TransactionType.REFUND, originalPaymentId: payment._id, status: TransactionStatus.SUCCEEDED })
       .lean();
@@ -521,6 +855,35 @@ export class PaymentsService {
           : payment.status === TransactionStatus.PARTIALLY_REFUNDED
             ? PaymentStatus.PARTIALLY_REFUNDED
             : PaymentStatus.COMPLETED;
+      const justIssued = issued.reduce((s, r) => s + (r.amount || 0), 0);
+      issued.forEach((r, i) => {
+        // The totals and the case's status change go on the last one.
+        const last = i === issued.length - 1;
+        this.audit(
+          c._id,
+          AuditAction.REFUNDED,
+          `Refund issued: ${formatMoney(r.amount, r.currency)} (${r.refundType === 'FULL' ? 'full' : 'partial'}) ` +
+            `of payment ${payment.transactionId}. Reason: ${r.refundReason || 'not given'}. ` +
+            `Refund ${r.transactionId}${r.providerReference ? `, ref ${r.providerReference}` : ''}`,
+          {
+            by: r.createdBy ?? null,
+            entityId: r._id,
+            ...(last
+              ? {
+                  changedFields: {
+                    'Refunded total': {
+                      old: formatMoney(Math.max(0, total - justIssued), payment.currency),
+                      new: formatMoney(total, payment.currency),
+                    },
+                    ...(c.paymentStatus !== next
+                      ? { 'Payment status': { old: paymentLabel(c.paymentStatus), new: paymentLabel(next) } }
+                      : {}),
+                  },
+                }
+              : {}),
+          },
+        );
+      });
       if (c.paymentStatus !== next) {
         await this.asSystem(
           `Refund recorded (${payment.transactionId})`,
@@ -555,7 +918,7 @@ export class PaymentsService {
     if (payment.provider === 'manual' || !payment.providerPaymentIntentId) {
       // Payment taken outside Stripe: record the refund made outside too.
       const now = new Date();
-      await this.txModel.create({
+      const row = await this.txModel.create({
         transactionId: await this.nextId('RFD'),
         type: TransactionType.REFUND,
         status: TransactionStatus.SUCCEEDED,
@@ -578,7 +941,7 @@ export class PaymentsService {
         occurredAt: now,
         createdBy: Types.ObjectId.isValid(by) ? by : null,
       });
-      return this.applyRefundTotals(payment);
+      return this.applyRefundTotals(payment, [row]);
     }
 
     const refund = await this.stripe().refunds.create({
@@ -596,6 +959,8 @@ export class PaymentsService {
     const c = await this.caseModel.findById(caseId);
     if (!c) throw new NotFoundException('Case not found');
     if (!this.isPaid(c)) {
+      const other = await otherPersonOf(this.roleModels, c, String(c.owner));
+      await assertNoOtherPaidCase(this.roleModels, String(c._id), [String(c.owner), other ?? '']);
       const owner: any = await this.userModel.findById(c.owner).lean();
       // The case may not have an agreementType yet -- a service is only written
       // onto it when it is paid for, which is what is happening here -- so the
@@ -625,14 +990,35 @@ export class PaymentsService {
       });
       // Recorded as the staff member who did it.
       RequestContext.set('statusReason', `Marked as paid by staff (${tx.transactionId})`);
+      const before = { status: c.paymentStatus ?? null, agreementType: c.agreementType ?? null };
       this.commitChosenService(c);
       c.paymentCompleted = true;
       c.paymentStatus = PaymentStatus.COMPLETED;
       if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.NOT_PAID) {
         c.workflowStatus = CaseWorkflowStatus.DRAFT;
       }
+      // Nobody in the couple paid, so the provisional owner is Partner 1.
+      await establishCaseRoles(this.roleModels, c, null);
       await c.save();
+      await setAsideDuplicateDrafts(this.roleModels, c);
       await this.userModel.updateOne({ _id: c.owner }, { $set: { paymentDone: true } });
+
+      this.audit(
+        c._id,
+        AuditAction.PAYMENT_SUCCEEDED,
+        `Marked as paid by staff (payment taken outside Stripe): ${q.display} for ${this.serviceName(service)}, ` +
+          `transaction ${tx.transactionId} (pricing: ${this.pricingBasis(q.serviceGroup)})`,
+        {
+          by: actor?.id ?? actor?._id ?? null,
+          entityId: tx._id,
+          changedFields: {
+            'Payment status': { old: paymentLabel(before.status), new: paymentLabel(c.paymentStatus) },
+            ...(before.agreementType !== (c.agreementType ?? null)
+              ? { 'Agreement type': { old: this.serviceName(before.agreementType), new: this.serviceName(c.agreementType) } }
+              : {}),
+          },
+        },
+      );
     }
     return c;
   }

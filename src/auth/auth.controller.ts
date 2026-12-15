@@ -144,7 +144,9 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(200)
-  async logout(@Res({ passthrough: true }) res: Response) {
+  async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    const owner = await this.authService.sessionOwner((req as any).cookies?.access_token);
+    if (owner) void this.securityEvents.loggedOut(owner);
     // clearCookie must match domain/path/sameSite/secure used when setting
     res.clearCookie('access_token', { ...DEFAULT_COOKIE_OPTIONS, path: '/' });
     return { success: true };
@@ -177,7 +179,8 @@ export class AuthController {
   @Post('reset-password')
   @HttpCode(200)
   async resetPassword(@Body() dto: ResetPasswordDto) {
-    await this.authService.resetPassword(dto.email, dto.token, dto.newPassword);
+    const user = await this.authService.resetPassword(dto.email, dto.token, dto.newPassword);
+    void this.securityEvents.passwordChanged(user, 'Reset password (emailed link)');
     return {
       success: true,
       message: 'Your password has been reset. You can now sign in.',
@@ -212,7 +215,8 @@ export class AuthController {
     if (!userDoc) {
       throw new NotFoundException('User not found after verification');
     }
-    void this.securityEvents.loginSucceeded(userDoc);
+    // The one-time email code is the second factor here.
+    void this.securityEvents.loginSucceeded(userDoc, 'Logged in with a one-time email code (OTP)');
 
     const userCase = await this.casesService.findByCaseId(userDoc.inviteCaseId);
 
