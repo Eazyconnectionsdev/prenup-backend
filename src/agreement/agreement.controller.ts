@@ -88,8 +88,8 @@ export class AgreementController {
 
   @UseGuards(JwtAuthGuard)
   @Get('all-versions')
-  async findAllVersions(@Param('caseId') caseId: string) {
-    return this.agreementService.findAllVersions(caseId);
+  async findAllVersions(@Param('caseId') caseId: string, @Req() req) {
+    return this.agreementService.findAllVersions(caseId, req.user.id);
   }
 
   @UseGuards(JwtAuthGuard)
@@ -97,8 +97,9 @@ export class AgreementController {
   getVersionDetail(
     @Param('caseId') caseId: string,
     @Param('documentId') documentId: string,
+    @Req() req,
   ) {
-    return this.agreementService.getVersionDetail(caseId, documentId);
+    return this.agreementService.getVersionDetail(caseId, documentId, req.user.id);
   }
 
   /**
@@ -113,6 +114,7 @@ export class AgreementController {
     @Param('documentId') documentId: string,
     @Param('kind') kind: string,
     @Res({ passthrough: true }) res: Response,
+    @Req() req,
   ) {
     if (kind !== 'docx' && kind !== 'pdf') {
       throw new BadRequestException('kind must be "docx" or "pdf"');
@@ -122,6 +124,7 @@ export class AgreementController {
       caseId,
       documentId,
       kind,
+      req.user.id,
     );
 
     res.set({

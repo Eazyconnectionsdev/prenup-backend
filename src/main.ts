@@ -58,6 +58,8 @@ async function bootstrap() {
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+      // Lets the browser read the file name of a downloaded agreement.
+      exposedHeaders: ['Content-Disposition'],
     });
 
     app.useGlobalPipes(

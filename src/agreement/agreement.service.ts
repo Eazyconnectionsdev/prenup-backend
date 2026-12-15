@@ -716,7 +716,10 @@ export class AgreementService {
     return { success: true };
     }
 
-  async findAllVersions(caseId: string) {
+  async findAllVersions(caseId: string, actorId: string) {
+    // Only staff, the couple and their own lawyers may see a case's agreement.
+    await this.validateCaseAndActor(caseId, actorId);
+
     const versions = await this.documentVersion
       .find({ caseId: new Types.ObjectId(caseId) })
       .sort({ majorVersion: -1, minorVersion: -1 })
@@ -737,10 +740,11 @@ export class AgreementService {
     }));
   }
 
-  async getVersionDetail(caseId: string, versionId: string) {
+  async getVersionDetail(caseId: string, versionId: string, actorId: string) {
     if (!Types.ObjectId.isValid(caseId) || !Types.ObjectId.isValid(versionId)) {
       throw new BadRequestException('Invalid case id or version id');
     }
+    await this.validateCaseAndActor(caseId, actorId);
 
     const version = await this.documentVersion
       .findOne({
@@ -823,10 +827,12 @@ export class AgreementService {
     caseId: string,
     versionId: string,
     kind: 'docx' | 'pdf',
+    actorId: string,
   ): Promise<{ buffer: Buffer; fileName: string; mimeType: string }> {
     if (!Types.ObjectId.isValid(caseId) || !Types.ObjectId.isValid(versionId)) {
       throw new BadRequestException('Invalid case or version id');
     }
+    await this.validateCaseAndActor(caseId, actorId);
 
     const version = await this.documentVersion
       .findOne({
@@ -877,6 +883,7 @@ export class AgreementService {
     if (!Types.ObjectId.isValid(caseId)) {
       throw new BadRequestException('Invalid case id');
     }
+    await this.validateCaseAndActor(caseId, lawyerId);
 
     const lock = await this.lockModel
       .findOne({ caseId: new Types.ObjectId(caseId) })
