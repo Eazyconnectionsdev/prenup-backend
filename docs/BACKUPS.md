@@ -15,12 +15,20 @@ and these settings are in `backups/` in the app folder.
   return.
 - Only the database is included. Uploaded files and agreements are in S3: turn
   on versioning for that bucket.
-- The files hold all client data and are not encrypted. Keep them on the
-  server, and delete any copy made for a test.
+- The files hold all client data and are not encrypted. Delete any copy made
+  for a test or a download once it is no longer needed.
+
+## Downloading
+
+**Admin -> Backups -> Download** saves one backup as a ZIP. The admin enters
+their password each time; five wrong ones stop that admin for 15 minutes. Each
+download is in the security log as "Downloaded a database backup", with who,
+when and which one. Unzip it to get the backup folder used below. Backups over
+4 GB have to be copied from the server instead.
 
 ## Restoring
 
-Needs MongoDB Database Tools (`mongorestore`). Each backup is a folder such as
+Needs MongoDB Database Tools (`mongorestore`). On the server each backup is a folder such as
 `/var/www/prenup-backend/backups/backup-2026-12-20T02-00-00Z`, holding one
 folder named after the database.
 
