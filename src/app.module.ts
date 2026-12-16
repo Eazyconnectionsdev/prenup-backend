@@ -19,6 +19,7 @@ import { PaymentsModule } from './payments/payments.module';
 import { GdprModule } from './gdpr/gdpr.module';
 import { ReportsModule } from './reports/reports.module';
 import { ErrorLogModule } from './errors/error-log.module';
+import { BackupModule } from './backups/backup.module';
 import { SentryModule } from '@sentry/nestjs/setup';
 
 
@@ -50,6 +51,7 @@ import { AppService } from './app.service';
     SeedModule,
     GdprModule,
     ReportsModule,
+    BackupModule,
 
 
   ],
