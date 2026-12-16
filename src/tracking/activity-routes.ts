@@ -158,6 +158,8 @@ const RULES: Rule[] = [
   { m: 'POST', r: new RegExp(`^/agreement/${ID}/document/lawyer/checkin$`), label: 'Checked in agreement', cat: C.DOCUMENT_ACCESS },
   { m: 'POST', r: new RegExp(`^/agreement/${ID}/document/lawyer/release$`), label: 'Released agreement lock', cat: C.DOCUMENT_ACCESS },
   { m: 'POST', r: /^\/admin\/payments\/refunds$/, label: 'Issued refund', cat: C.CASE_UPDATE },
+  { m: 'POST', r: /^\/admin\/backups$/, label: 'Started a database backup', cat: C.SECURITY },
+  { m: 'PUT', r: /^\/admin\/backups\/settings$/, label: 'Changed the database backup settings', cat: C.SECURITY },
   { m: 'POST', r: /^\/admin\/gdpr-requests$/, label: 'Logged GDPR request', cat: C.ACCOUNT_CHANGE },
   { m: 'PATCH', r: /^\/admin\/gdpr-requests\//, label: 'Updated GDPR request', cat: C.ACCOUNT_CHANGE },
   { m: '*', r: /^\/admin\/(case-managers|lawyers|companies|users|settings)/, label: 'Changed staff / directory record', cat: C.ACCOUNT_CHANGE, generic: true },
