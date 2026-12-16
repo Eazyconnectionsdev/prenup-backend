@@ -50,7 +50,8 @@ import { InvitePartnerDto } from '../cases/dto/Invite-partner.dto';
 import { PartnerInviteService } from './partner-invite.service';
 import { AgreementService } from '../agreement/agreement.service';
 import { generateCaseNumber } from '../utils/case-number.util';
-import { canViewCase, caseLawyerIds } from './case-access.util';
+import { canViewCase, caseLawyerIds, isStaffRole } from './case-access.util';
+import { assertCmMayAct } from './case-manager/cm-action.guard';
 import {
   assertNoOtherPaidCase,
   claimInitialPayment,
@@ -2718,6 +2719,97 @@ async rejectCaseByUser(
     });
 
     return (await this.findById(caseId, true)) ?? c;
+  }
+
+  /**
+   * Emails a message to the lawyer acting for one partner. A partner can only
+   * write to their own lawyer; a case manager (on a case assigned to them) or
+   * an admin chooses whose. The lawyer's reply goes to the sender.
+   */
+  async messageLawyer(
+    caseId: string,
+    actor: { id: string; role?: string },
+    data: { message: string; side?: 'P1' | 'P2' },
+  ): Promise<{ message: string }> {
+    if (!Types.ObjectId.isValid(caseId))
+      throw new BadRequestException('Invalid case id');
+
+    const c = await this.caseModel.findById(caseId).exec();
+    if (!c) throw new NotFoundException('Case not found');
+
+    const staff = isStaffRole(actor.role);
+    let side: 'P1' | 'P2';
+    if (staff) {
+      assertCmMayAct(c, actor, 'casework');
+      if (!data.side)
+        throw new BadRequestException("Choose which partner's lawyer to write to");
+      side = data.side;
+    } else {
+      side =
+        this.preQuestionnaireSlotFor(c, actor.id) === 'preQuestionnaireUser1'
+          ? 'P1'
+          : 'P2';
+    }
+
+    if (
+      c.workflowStatus === CaseWorkflowStatus.ARCHIVED ||
+      c.workflowStatus === CaseWorkflowStatus.CANCELLED
+    ) {
+      throw new BadRequestException('This case is closed');
+    }
+
+    const ids = caseLawyerIds(c);
+    const lawyerId = side === 'P1' ? ids.p1 : ids.p2;
+    if (!lawyerId) {
+      throw new BadRequestException(
+        staff
+          ? 'This partner has no lawyer yet'
+          : 'Choose your lawyer before sending a message',
+      );
+    }
+    const lawyer = await this.lawyerModel.findById(lawyerId).lean().exec();
+    if (!lawyer) throw new NotFoundException('Lawyer not found');
+
+    // Unlike the automatic emails, a failure is reported: the sender must not
+    // think the lawyer has read something that never reached them.
+    let sent = false;
+    try {
+      sent = await this.mailService.sendLawyerMessage(c, {
+        side,
+        lawyer: lawyer as any,
+        senderId: actor.id,
+        fromStaff: staff,
+        message: data.message,
+      });
+    } catch (err) {
+      console.error(
+        `Failed to send the message to the lawyer for case ${c.caseNumber ?? c._id}`,
+        err,
+      );
+      throw new ServiceUnavailableException(
+        "Your message couldn't be sent. Please try again in a few minutes.",
+      );
+    }
+    if (!sent) {
+      throw new BadRequestException(
+        'This lawyer has no email address on file, so the message was not sent',
+      );
+    }
+
+    // That it was sent, never what it said: the audit trail is read by more
+    // people than the lawyer it was written to.
+    this.recordAudit({
+      caseId: c._id,
+      userId: actor.id,
+      action: AuditAction.EMAIL_SENT,
+      stage: 'Message to lawyer',
+      entityType: 'Lawyer',
+      entityId: lawyerId,
+      userRole: staff ? actor.role : side === 'P1' ? 'PRIMARY' : 'SECONDARY',
+      notes: `Sent a message to ${(lawyer as any).name ?? 'the lawyer'} (${side === 'P1' ? 'Partner 1' : 'Partner 2'}'s lawyer)`,
+    });
+
+    return { message: 'Message sent' };
   }
 
   async setInviteCredentials(

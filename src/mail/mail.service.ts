@@ -43,6 +43,7 @@ import {
   buildLawyerSelectedByYouEmail,
   buildPartnerSelectedLawyerEmail,
   buildLawyerSelectedNotificationEmail,
+  buildLawyerMessageEmail,
   buildBothLawyersSelectedEmail,
   buildLawyerAssignedByCaseManagerEmail,
   buildInactivityReminderEmail,
@@ -50,7 +51,7 @@ import {
   InactiveCaseRow,
   LawyerSelectedNotes,
 } from './templates/couple.templates';
-import { BRAND, BRAND_HTML, esc, formatEmailDate } from './templates/template-utils';
+import { BRAND, BRAND_HTML, esc, formatEmailDate, nameCase } from './templates/template-utils';
 
 // ---------------------------------------------------------------------------
 // Shared HTML email layout – matches Let's Prenup brand design
@@ -521,9 +522,7 @@ export class MailService implements OnModuleInit {
     const other = p.side === 'P1' ? p2 : p1;
     const lawyerName = p.lawyer?.name || [p.lawyer?.firstName].filter(Boolean).join(' ') || 'your lawyer';
     const firmName = p.lawyer?.company && typeof p.lawyer.company === 'object' ? p.lawyer.company.name : null;
-    const lawyerEmail = [p.lawyer?.workEmail, p.lawyer?.directEmail, p.lawyer?.publicEmail]
-      .map((e) => (typeof e === 'string' ? e.trim() : ''))
-      .find((e) => e.includes('@'));
+    const lawyerEmail = this.lawyerEmailOf(p.lawyer);
 
     const sends: Promise<unknown>[] = [];
     if (lawyerEmail) {
@@ -572,6 +571,48 @@ export class MailService implements OnModuleInit {
       sends.push(this.sendRaw({ to: other.email, ...mail }).catch(() => null));
     }
     await Promise.all(sends);
+  }
+
+  /** Where emails to a lawyer go: their work address first. */
+  private lawyerEmailOf(lawyer: { workEmail?: string; directEmail?: string; publicEmail?: string } | null | undefined) {
+    return [lawyer?.workEmail, lawyer?.directEmail, lawyer?.publicEmail]
+      .map((e) => (typeof e === 'string' ? e.trim() : ''))
+      .find((e) => e.includes('@'));
+  }
+
+  /**
+   * A message from a partner, or from staff, to the lawyer acting for that
+   * partner. Replies go to the sender. False when the lawyer has no email
+   * address; throws when the email could not be sent.
+   */
+  async sendLawyerMessage(
+    caseDoc: any,
+    p: {
+      side: 'P1' | 'P2';
+      lawyer: { name?: string; workEmail?: string; directEmail?: string; publicEmail?: string };
+      senderId: string;
+      fromStaff: boolean;
+      message: string;
+    },
+  ): Promise<boolean> {
+    const lawyerEmail = this.lawyerEmailOf(p.lawyer);
+    if (!lawyerEmail) return false;
+
+    const [{ p1, p2 }, sender] = await Promise.all([this.coupleOf(caseDoc), this.resolveUser(p.senderId)]);
+    const client = p.side === 'P1' ? p1 : p2;
+    const side = p.side === 'P1' ? 'Partner 1' : 'Partner 2';
+    const mail = buildLawyerMessageEmail({
+      lawyerName: p.lawyer?.name,
+      caseId: getDisplayCaseId(caseDoc),
+      caseUrl: `${this.frontendUrl()}/lawyer/assigned-cases/case/${String(caseDoc?._id ?? caseDoc?.id ?? '')}`,
+      senderName: sender?.name || (p.fromStaff ? 'The case manager' : side),
+      senderRole: !p.fromStaff ? 'your client' : sender?.role === 'case_manager' ? 'case manager' : `${BRAND} team`,
+      senderEmail: sender?.email,
+      clientName: `${nameCase(client?.name) || side} (${side})`,
+      message: p.message,
+    });
+    await this.sendRaw({ to: lawyerEmail, ...mail, replyTo: sender?.email ?? undefined });
+    return true;
   }
 
   /** Inactivity reminder to one partner. */

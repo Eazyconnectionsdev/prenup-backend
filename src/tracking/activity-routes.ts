@@ -131,6 +131,7 @@ const RULES: Rule[] = [
   { m: 'POST', r: new RegExp(`^/case-manager/${ID}/archive$`), label: 'Archived case', cat: C.STATUS_CHANGE },
   { m: 'POST', r: new RegExp(`^/cases/${ID}/approve$`), label: 'Approved case', cat: C.STATUS_CHANGE },
   { m: 'POST', r: new RegExp(`^/cases/${ID}/reject$`), label: 'Rejected case', cat: C.STATUS_CHANGE },
+  { m: 'POST', r: new RegExp(`^/cases/${ID}/lawyer-message$`), label: 'Sent a message to a lawyer', cat: C.CASE_UPDATE },
   { m: 'POST', r: new RegExp(`^/cases/${ID}/unlock$`), label: 'Unlocked questionnaire section', cat: C.CASE_UPDATE },
   { m: 'POST', r: new RegExp(`^/cases/${ID}/payment-completed$`), label: 'Marked case as paid', cat: C.STATUS_CHANGE },
   { m: 'POST', r: new RegExp(`^/cases/${ID}/questionnaire/`), label: 'Updated questionnaire', cat: C.CASE_UPDATE },
