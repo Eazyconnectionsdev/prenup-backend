@@ -1,8 +1,11 @@
 # CI: every pull request is installed and built, so a broken build shows on
 # the PR before it is merged.
-# CD: every push to main (a merged PR) is built again, then deployed to the
-# server over SSH by scripts/deploy.sh, which reloads the app under pm2 and
-# rolls back if it does not come up healthy. "Run workflow" on main redeploys.
+# CD: every push to main or dev (a merged PR) is built again, then deployed to
+# the server over SSH by scripts/deploy.sh, which reloads the app under pm2 and
+# rolls back if it does not come up healthy. "Run workflow" on main or dev
+# redeploys that branch.
+#   main -> production   /var/www/prenup-backend       api.letsprenup.co.uk
+#   dev  -> development  /var/www/prenup-backend-dev   api-dev.letsprenup.co.uk
 #
 # Setup (secrets, server user, deploy key): docs/DEPLOYMENT.md
 
@@ -11,7 +14,7 @@ name: Backend CI/CD
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
@@ -47,20 +50,25 @@ jobs:
         run: yarn build
 
   deploy:
-    name: Deploy to production (pm2)
+    name: Deploy to ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }} (pm2)
     needs: build
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
-      name: production
-      url: https://api.letsprenup.co.uk/api
-    # Deploys run one after another, never two at once, and none is cancelled
-    # half way through.
+      name: ${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
+      url: ${{ github.ref == 'refs/heads/main' && 'https://api.letsprenup.co.uk/api' || 'https://api-dev.letsprenup.co.uk/api' }}
+    # Deploys of one environment run one after another, never two at once, and
+    # none is cancelled half way through.
     concurrency:
-      group: deploy-production
+      group: deploy-${{ github.ref == 'refs/heads/main' && 'production' || 'development' }}
       cancel-in-progress: false
     env:
+      # Which checkout and pm2 app scripts/deploy.sh works on.
+      APP_NAME: ${{ github.ref == 'refs/heads/main' && 'prenup-backend' || 'prenup-backend-dev' }}
+      APP_PORT: ${{ github.ref == 'refs/heads/main' && '5000' || '5100' }}
+      # Both environments are on one server, so they share the repository
+      # secrets. To move one, set these under its GitHub Environment.
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
       DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -94,7 +102,9 @@ jobs:
           ssh -i ~/.ssh/deploy_key -p "${DEPLOY_PORT:-22}" \
             -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o ServerAliveInterval=30 -o ServerAliveCountMax=10 \
-            "$DEPLOY_USER@$DEPLOY_HOST" "bash -s -- $GITHUB_SHA" < scripts/deploy.sh
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "APP_DIR=/var/www/$APP_NAME APP_NAME=$APP_NAME BRANCH=$GITHUB_REF_NAME HEALTH_URL=http://127.0.0.1:$APP_PORT/api bash -s -- $GITHUB_SHA" \
+            < scripts/deploy.sh
 
       - name: Remove SSH key
         if: always()

@@ -2,7 +2,9 @@
 
 The backend runs on the Ubuntu server under pm2, from the git checkout at
 `/var/www/prenup-backend` (`ecosystem.config.js`, app `prenup-backend`,
-`127.0.0.1:5000`). GitHub Actions builds every change and deploys `main`.
+`127.0.0.1:5000`). GitHub Actions builds every change and deploys `main`. The `dev` branch
+deploys to a second, separate copy on the same server: see "Production and
+development" below.
 
 ## What happens
 
@@ -35,6 +37,30 @@ commit and its `dist/` are restored and reloaded. Either way the job fails and
 its log shows why.
 
 The server's `.env`, `logs/` and `.cache/` are not in git and are never touched.
+
+## Production and development
+
+| | Production | Development |
+|---|---|---|
+| Branch | `main` | `dev` |
+| Address | `https://api.letsprenup.co.uk/api` | `https://api-dev.letsprenup.co.uk/api` |
+| Folder | `/var/www/prenup-backend` | `/var/www/prenup-backend-dev` |
+| pm2 app | `prenup-backend` | `prenup-backend-dev` |
+| Port | 5000 | 5100 |
+| GitHub Environment | `production` | `development` |
+
+Work goes: feature branch -> PR to `dev` -> test -> PR from `dev` to `main`.
+A push to either branch deploys only that environment. An urgent fix branches
+from `main`, and `main` is then merged back into `dev`.
+
+Each folder has its own `.env`. Development must have its own database, S3
+bucket, `JWT_SECRET` and Stripe test keys. Both use the same server and the
+same `DEPLOY_*` repository secrets. To set up the development side, follow
+`DEV_SERVER_SETUP_PROMPT.md`.
+
+The manual commands below are for production. For development, set `APP_DIR`,
+`APP_NAME`, `BRANCH` and `HEALTH_URL` as shown at the top of
+`scripts/deploy.sh`.
 
 ## One-time setup
 

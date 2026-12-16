@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/deploy.sh -- deploy prenup-backend on the server under pm2.
 #
-# GitHub Actions runs it over SSH on every push to main, piping this file from
+# GitHub Actions runs it over SSH on every push to main or dev, piping this file from
 # the commit being deployed (see .github/workflows/backend-ci-cd.yml):
 #
 #   ssh deploy-user@server 'bash -s -- <commit-sha>' < scripts/deploy.sh
@@ -17,7 +17,12 @@
 # are put back and the running app is never touched. If the new build does not
 # come up healthy, the previous commit and its dist/ are restored and reloaded.
 #
-# Settings (environment variables, with their defaults):
+# By hand for the development API, in /var/www/prenup-backend-dev:
+#
+#   APP_DIR=/var/www/prenup-backend-dev APP_NAME=prenup-backend-dev BRANCH=dev \
+#     HEALTH_URL=http://127.0.0.1:5100/api bash scripts/deploy.sh
+#
+# Settings (environment variables, with their defaults, which are production's):
 #   APP_DIR       /var/www/prenup-backend
 #   APP_NAME      prenup-backend               the pm2 app in ecosystem.config.js
 #   BRANCH        main

@@ -41,6 +41,42 @@ module.exports = {
         PUPPETEER_CACHE_DIR: "/var/www/prenup-backend/.cache/puppeteer",
         CRASH_LOG_PATH: "/var/www/prenup-backend/logs/crash.log",
       }
+    },
+
+    // The development API (branch dev, api-dev.letsprenup.co.uk): a second
+    // checkout on the same server with its own folder, port, .env and logs.
+    // Always start one app by name (--only), never this whole file, so that
+    // working on one never restarts the other.
+    {
+      name: "prenup-backend-dev",
+      script: "dist/main.js",
+      cwd: "/var/www/prenup-backend-dev",
+      instances: 1,
+      exec_mode: "fork",
+      watch: false,
+
+      error_file: "/var/www/prenup-backend-dev/logs/pm2-error.log",
+      out_file: "/var/www/prenup-backend-dev/logs/pm2-out.log",
+      log_date_format: "YYYY-MM-DD HH:mm:ss Z",
+      time: true,
+
+      // Lower than production's, which shares this server's memory.
+      max_memory_restart: "500M",
+      kill_timeout: 12000,
+      min_uptime: 10000,
+      max_restarts: 10,
+      restart_delay: 2000,
+
+      env: {
+        // "production" here too: it is what makes the login cookie Secure.
+        // SENTRY_ENVIRONMENT tells the two apart in Sentry.
+        NODE_ENV: "production",
+        SENTRY_ENVIRONMENT: "development",
+        PORT: 5100,
+        HOST: "127.0.0.1",
+        PUPPETEER_CACHE_DIR: "/var/www/prenup-backend-dev/.cache/puppeteer",
+        CRASH_LOG_PATH: "/var/www/prenup-backend-dev/logs/crash.log",
+      }
     }
   ]
 };
