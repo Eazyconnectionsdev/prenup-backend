@@ -30,6 +30,7 @@ import { InvitePartnerDto } from '../cases/dto/Invite-partner.dto';
 import { CompleteOnboardingDto } from './dto/complete-onboarding.dto';
 import { assertCmMayAct } from './case-manager/cm-action.guard';
 import { PayCaseDto } from './dto/pay-case.dto';
+import { LawyerMessageDto } from './dto/lawyer-message.dto';
 import { MatrimonialAgreementDto } from './dto/matrimonial-agreement.dto';
 
 // IMPORTANT:
@@ -497,6 +498,29 @@ export class CasesController {
       id,
       (user.id ?? user._id)?.toString(),
       body?.lawyerId ?? '',
+    );
+  }
+
+  // ============================================================
+  // MESSAGE A CHOSEN LAWYER (emailed to them)
+  // POST /cases/:id/lawyer-message
+  //
+  // A partner writes to their own lawyer; staff say whose with `side`.
+  // ============================================================
+
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/lawyer-message')
+  async messageLawyer(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: LawyerMessageDto,
+  ) {
+    const user = this.ensureUser(req);
+
+    return this.casesService.messageLawyer(
+      id,
+      { id: (user.id ?? user._id)?.toString(), role: user.role },
+      body,
     );
   }
 

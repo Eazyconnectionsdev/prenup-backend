@@ -450,6 +450,48 @@ export function buildLawyerSelectedNotificationEmail(p: {
 }
 
 // ---------------------------------------------------------------------------
+// A message written to the lawyer by their client or the case manager
+// ---------------------------------------------------------------------------
+export function buildLawyerMessageEmail(p: {
+  lawyerName?: string | null;
+  caseId: string;
+  caseUrl: string;
+  senderName: string;
+  senderRole: string;
+  senderEmail?: string | null;
+  clientName: string;
+  message: string;
+}) {
+  const sender = nameCase(p.senderName);
+  const subject = `New Message from ${sender} – Case ${p.caseId}`;
+  const reply = p.senderEmail
+    ? `Reply to this email to answer ${sender} directly (${p.senderEmail}).`
+    : 'Sign in to your lawyer portal to see the case.';
+  const text =
+    `${hello(p.lawyerName)}\n\n` +
+    `${sender} (${p.senderRole}) has sent you a message about Case ${p.caseId}.` +
+    `${notesText('Message', p.message)}\n\n` +
+    `Client: ${p.clientName}\n\n${reply}\n\nView the case in your lawyer portal: ${p.caseUrl}\n\nTeam ${BRAND}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'New Message',
+    heading: 'You Have a New Message',
+    icon: '✉️',
+    body: `${helloHtml(p.lawyerName)}<br/><br/>
+           <strong>${esc(sender)}</strong> (${esc(p.senderRole)}) has sent you a message about <strong>Case ${esc(p.caseId)}</strong>.`,
+    highlightBox: notesBox('Message', p.message, 'info'),
+    detailsList: [
+      { label: 'Case Number', value: esc(p.caseId) },
+      { label: 'Client', value: esc(p.clientName) },
+      ...(p.senderEmail ? [{ label: 'Reply To', value: esc(p.senderEmail) }] : []),
+    ],
+    ctaLabel: 'View Case',
+    ctaUrl: p.caseUrl,
+    footerNote: `${esc(reply)}<br/><br/>This email contains client details. Please do not forward it.`,
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
 // EM-010 Independent Legal Representatives Assigned: both partners have
 // finished the pre-lawyer stage (replaces the old "First Phase Completed").
 // ---------------------------------------------------------------------------
