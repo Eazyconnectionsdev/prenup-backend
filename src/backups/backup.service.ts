@@ -17,7 +17,7 @@ const IN_PROGRESS = '.in-progress';
 const MANIFEST = 'manifest.json';
 const SETTINGS = 'settings.json';
 // The time first, so the names sort oldest to newest.
-const BACKUP_NAME = /^backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$/;
+export const BACKUP_NAME = /^backup-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$/;
 
 // Never fill the disk the API runs on.
 const MIN_FREE_BYTES = 500 * MB;
