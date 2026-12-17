@@ -3396,6 +3396,14 @@ async rejectCaseByUser(
     if (!Types.ObjectId.isValid(managerId))
       throw new BadRequestException('Invalid manager id');
 
+    // They are sent this case's emails, so it must be a case manager.
+    const isManager = await this.userModel.exists({
+      _id: new Types.ObjectId(managerId),
+      role: 'case_manager',
+      active: { $ne: false },
+    });
+    if (!isManager) throw new BadRequestException('Choose an active case manager.');
+
     (c as any).assignedCaseManager = new Types.ObjectId(managerId);
 
     // Assigning a case manager never moves the case on. A case reaches the
