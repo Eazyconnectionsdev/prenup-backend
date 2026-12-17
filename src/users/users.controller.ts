@@ -8,7 +8,6 @@ import { JwtAuthGuard } from '../common/jwt-auth.guard';
 import { RolesGuard } from '../common/roles.guard';
 import { Roles } from '../common/roles.decorator';
 import { UpdateUserProfileDto } from './interface/update-user-profile.dto';
-import { UpdatePartnerProfileDto } from './interface/update-partner-profile.dto';
 @Controller('users')
 export class UsersController {
   constructor(private usersService: UsersService) { }
@@ -40,16 +39,6 @@ export class UsersController {
     );
   }
 
-  @UseGuards(JwtAuthGuard)
-  @Patch('partner/profile')
-  async updatePartnerProfile(
-    @Req() req,
-    @Body() updatePartnerDto: UpdatePartnerProfileDto,
-  ) {
-    return this.usersService.updatePartnerProfile(
-      req.user.id,
-      updatePartnerDto,
-    );
-  }
-
+  // There is deliberately no route to edit the partner's profile: each
+  // partner's details are theirs alone to change (PATCH /users/profile).
 }

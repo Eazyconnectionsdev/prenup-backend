@@ -382,6 +382,15 @@ export class AuthService {
 
     }
 
+    // One partner per case. Checked before the token, because accepting clears
+    // the token: a repeat submit or a reused link would otherwise be told
+    // "Invalid token" for an invitation that in fact worked.
+    if (caseDoc.invitedUser) {
+      throw new BadRequestException(
+        'This invitation has already been accepted. Please sign in.',
+      );
+    }
+
     if (
       !caseDoc.inviteToken ||
       caseDoc.inviteToken !== token
@@ -390,11 +399,6 @@ export class AuthService {
         'Invalid token',
       );
 
-    }
-
-    // One partner per case.
-    if (caseDoc.invitedUser) {
-      throw new BadRequestException('This case already has a partner');
     }
 
     if (

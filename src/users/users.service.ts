@@ -8,7 +8,6 @@ import { ConfigService } from '@nestjs/config';
 import { User, UserDocument } from './schemas/user.schema';
 import { NotFoundException } from '@nestjs/common';
 import { UpdateUserProfileDto } from './interface/update-user-profile.dto';
-import { UpdatePartnerProfileDto } from './interface/update-partner-profile.dto';
 
 @Injectable()
 export class UsersService {
@@ -261,31 +260,5 @@ async updateProfile(
       .exec();
 
     return { partner: partner ?? null };
-  }
-
-  async updatePartnerProfile(
-    userId: string,
-    updateData: UpdatePartnerProfileDto,
-  ) {
-    const partnerId = await this.resolvePartnerId(userId);
-    if (!partnerId) {
-      throw new BadRequestException('No partner is linked to this account yet');
-    }
-
-    const partner = await this.userModel
-      .findByIdAndUpdate(
-        partnerId,
-        { $set: updateData },
-        { new: true, runValidators: true },
-      )
-      .select(UsersService.PARTNER_FIELDS)
-      .lean()
-      .exec();
-
-    if (!partner) {
-      throw new NotFoundException('Partner not found');
-    }
-
-    return { partner };
   }
 }
