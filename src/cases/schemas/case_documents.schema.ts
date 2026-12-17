@@ -20,6 +20,9 @@ export enum DocumentCategory {
   LEGAL_DOCUMENT = 'LEGAL_DOCUMENT',
   EXECUTION_PACK = 'EXECUTION_PACK',
   CM_ATTACHMENT = 'CM_ATTACHMENT',
+  COUPLE_CONFIRMATION = 'COUPLE_CONFIRMATION',
+  ILA_EVIDENCE = 'ILA_EVIDENCE',
+  FINAL_CONFIRMATION = 'FINAL_CONFIRMATION',
   OTHER = 'OTHER',
 }
 
@@ -51,10 +54,18 @@ export class CaseDocumentEntity {
   @Prop()
   fileSize?: number;
 
-  @Prop({
-    required: true,
-  })
-  fileUrl!: string;
+  // Where the file is in S3 (CaseFilesService). Missing on uploads made
+  // before files were kept.
+  @Prop({ type: String, select: false })
+  fileKey?: string;
+
+  // The partner the file is about; null for the case as a whole.
+  @Prop({ type: String, enum: ['P1', 'P2', null], default: null })
+  side?: 'P1' | 'P2' | null;
+
+  // Older records only: the file's name, never a working link.
+  @Prop()
+  fileUrl?: string;
 
   @Prop({
     enum: Object.values(

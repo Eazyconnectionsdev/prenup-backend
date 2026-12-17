@@ -1,5 +1,12 @@
 
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleInit,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcrypt';
@@ -20,6 +27,10 @@ import { MailService } from '../mail/mail.service';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { Case, CaseDocument, CaseWorkflowStatus } from '../cases/schemas/case.schema';
 import { Settings, SettingsDocument } from './schemas/settings.schema';
+
+const ADMIN_ROLES = ['admin', 'superadmin'];
+// 'lawyer' is left out: a lawyer's login is made with their profile.
+const ASSIGNABLE_ROLES = ['end_user', 'case_manager', ...ADMIN_ROLES];
 
 export const MAX_COMPANY_FILE_BYTES = 10 * 1024 * 1024;
 
@@ -56,7 +67,7 @@ const COMPANY_OPTIONAL_FIELDS = [
 ] as const;
 
 @Injectable()
-export class AdminService {
+export class AdminService implements OnModuleInit {
   private readonly logger = new Logger(AdminService.name);
 
   constructor(
@@ -72,6 +83,21 @@ export class AdminService {
     private mailService: MailService,
   ) {}
 
+
+  /**
+   * Role changes used to write 'user' for a client. It is not a role, so the
+   * account could open nothing and failed to save; 'end_user' was meant.
+   */
+  async onModuleInit() {
+    try {
+      const { modifiedCount } = await this.userModel
+        .updateMany({ role: 'user' }, { $set: { role: 'end_user' } })
+        .exec();
+      if (modifiedCount) this.logger.log(`Repaired ${modifiedCount} account(s) with the invalid role 'user'`);
+    } catch (err: any) {
+      this.logger.error(`Could not repair accounts with the invalid role 'user': ${err?.message}`);
+    }
+  }
 
   // ---------------- Dashboard -----------------
   async getDashboard() {
@@ -326,19 +352,46 @@ export class AdminService {
     return u;
   }
 
-  async updateUserRole(id: string, role: string, actorId: string) {
+  /**
+   * Who may change another account's role, or switch the account off: never
+   * your own, and only a super admin for an admin or super admin account.
+   * Returns the account's role as checked.
+   */
+  private async assertMayManageAccount(id: string, actor: { id?: any; _id?: any; role?: string }): Promise<string> {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid user id');
-    const allowed = ['user', 'admin', 'superadmin', 'case_manager'];
-    if (!allowed.includes(role)) throw new BadRequestException('Invalid role');
+    const target = await this.userModel.findById(id).select('role').lean().exec();
+    if (!target) throw new NotFoundException('User not found');
+    if (String(target._id) === String(actor.id ?? actor._id)) {
+      throw new ForbiddenException('You cannot change your own account here.');
+    }
+    if (ADMIN_ROLES.includes(target.role) && actor.role !== 'superadmin') {
+      throw new ForbiddenException('Only a super admin can change an admin account.');
+    }
+    return target.role;
+  }
+
+  async updateUserRole(id: string, role: string, actor: { id?: any; _id?: any; role?: string }) {
+    if (!ASSIGNABLE_ROLES.includes(role)) {
+      throw new BadRequestException(
+        role === 'lawyer'
+          ? 'Add lawyers from the Lawyers list, so that their login has a lawyer profile.'
+          : 'Invalid role',
+      );
+    }
+    const current = await this.assertMayManageAccount(id, actor);
+    if (ADMIN_ROLES.includes(role) && actor.role !== 'superadmin') {
+      throw new ForbiddenException('Only a super admin can make someone an admin.');
+    }
+    // Matched on the role that was checked, in case it has just changed.
     const updated = await this.userModel
-      .findByIdAndUpdate(id, { role }, { new: true })
+      .findOneAndUpdate({ _id: id, role: current }, { role }, { new: true, runValidators: true })
       .exec();
-    if (!updated) throw new NotFoundException('User not found');
+    if (!updated) throw new NotFoundException('This account has just changed. Please try again.');
     return updated;
   }
 
-  async deactivateUser(id: string, actorId: string) {
-    if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid user id');
+  async deactivateUser(id: string, actor: { id?: any; _id?: any; role?: string }) {
+    await this.assertMayManageAccount(id, actor);
     // Partner 1 (whoever paid for the case) cannot be deleted: the case, its
     // payment and Partner 2 all depend on them, archived cases included.
     const asPartner1 = await this.caseModel
@@ -772,6 +825,10 @@ export class AdminService {
     const { companyId, companyName } = await this.assertCompanyExists(payload.company);
     const email = payload.workEmail.trim().toLowerCase();
     let user: any = await this.findLawyerUser(current);
+    // This sets the login's email and password, so never an admin's.
+    if (user && ADMIN_ROLES.includes(user.role)) {
+      throw new ForbiddenException('This lawyer profile is linked to an admin account.');
+    }
 
     const link: Record<string, any> = {};
     if (!user) {

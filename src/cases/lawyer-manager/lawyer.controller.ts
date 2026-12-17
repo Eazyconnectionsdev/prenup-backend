@@ -21,10 +21,12 @@ import { RolesGuard } from '../../common/roles.guard';
 
 
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 
 import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 
 import { LawyerService } from './lawyer.service';
+import { MAX_CASE_FILE_BYTES, sendCaseFile } from '../case-files/case-files.service';
 import { LawyerCaseGuard } from './lawyer-case.guard';
 import { LawyerAction, LawyerActionGuard } from './lawyer-action.guard';
 import { LawyerProfileService, MAX_MY_PHOTO_BYTES } from './lawyer-profile.service';
@@ -479,7 +481,7 @@ export class LawyerController {
   @UseGuards(LawyerActionGuard)
   @LawyerAction('p1-ila')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async completeP1ILA(
     @Req() req,
@@ -499,7 +501,7 @@ export class LawyerController {
   @UseGuards(LawyerActionGuard)
   @LawyerAction('p2-ila')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async completeP2ILA(
     @Req() req,
@@ -566,7 +568,7 @@ export class LawyerController {
   @UseGuards(LawyerActionGuard)
   @LawyerAction('p1-confirmation')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async finalP1Confirmation(
     @Req() req,
@@ -586,7 +588,7 @@ export class LawyerController {
   @UseGuards(LawyerActionGuard)
   @LawyerAction('p2-confirmation')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async finalP2Confirmation(
     @Req() req,
@@ -638,7 +640,7 @@ export class LawyerController {
   @UseGuards(LawyerActionGuard)
   @LawyerAction('casework')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadDocument(
     @Req() req,
@@ -647,20 +649,35 @@ export class LawyerController {
   ) {
     const user = this.ensureUser(req);
 
+    // A lawyer's file belongs to the partner they act for.
     return this.lawyerService.uploadDocument(
       caseId,
       file,
       user.id,
+      req.lawyerSides?.[0] ?? null,
     );
   }
 
   @Get(':caseId/documents')
   async documents(
+    @Req() req,
     @Param('caseId') caseId: string,
   ) {
     return this.lawyerService.documents(
       caseId,
+      this.ensureUser(req),
     );
+  }
+
+  @Get(':caseId/documents/:documentId/download')
+  async downloadDocument(
+    @Req() req,
+    @Param('caseId') caseId: string,
+    @Param('documentId') documentId: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const user = this.ensureUser(req);
+    return sendCaseFile(res, await this.lawyerService.openDocument(caseId, documentId, user));
   }
 
   @Delete(':caseId/documents/:documentId')
@@ -676,7 +693,7 @@ export class LawyerController {
     return this.lawyerService.deleteDocument(
       caseId,
       documentId,
-      user.id,
+      user,
     );
   }
 

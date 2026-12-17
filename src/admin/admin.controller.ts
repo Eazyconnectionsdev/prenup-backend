@@ -159,14 +159,14 @@ export class AdminController {
   ) {
     const user = this.ensureUser(req);
     if (!this.isAdmin(user)) throw new BadRequestException('Admin only');
-    return this.adminService.updateUserRole(id, role, user.id || user._id);
+    return this.adminService.updateUserRole(id, role, user);
   }
 
   @Patch('users/:id/deactivate')
   async deactivateUser(@Req() req, @Param('id') id: string) {
     const user = this.ensureUser(req);
     if (!this.isAdmin(user)) throw new BadRequestException('Admin only');
-    return this.adminService.deactivateUser(id, user.id || user._id);
+    return this.adminService.deactivateUser(id, user);
   }
 
   // =============================================
