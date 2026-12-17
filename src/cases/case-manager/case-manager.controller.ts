@@ -9,6 +9,7 @@ import {
   Param,
   Post,
   Req,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -17,12 +18,14 @@ import {
 } from '@nestjs/common';
 
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 
 import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 import { Roles } from '../../common/roles.decorator';
 import { RolesGuard } from '../../common/roles.guard';
 
 import { CaseManagerService } from './case-manager.service';
+import { MAX_CASE_FILE_BYTES, sendCaseFile } from '../case-files/case-files.service';
 
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
 import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
@@ -184,7 +187,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('review')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadP1Confirmation(
     @Req() req,
@@ -204,7 +207,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('review')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadP2Confirmation(
     @Req() req,
@@ -279,7 +282,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('casework')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadDocument(
     @Req() req,
@@ -297,11 +300,24 @@ export class CaseManagerController {
 
   @Get(':caseId/documents')
   async getDocuments(
+    @Req() req,
     @Param('caseId') caseId: string,
   ) {
     return this.caseManagerService.getDocuments(
       caseId,
+      this.ensureUser(req),
     );
+  }
+
+  @Get(':caseId/documents/:documentId/download')
+  async downloadDocument(
+    @Req() req,
+    @Param('caseId') caseId: string,
+    @Param('documentId') documentId: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const user = this.ensureUser(req);
+    return sendCaseFile(res, await this.caseManagerService.openDocument(caseId, documentId, user));
   }
 
   @Delete(':caseId/documents/:documentId')
@@ -317,7 +333,7 @@ export class CaseManagerController {
     return this.caseManagerService.deleteDocument(
       caseId,
       documentId,
-      user.id,
+      user,
     );
   }
 

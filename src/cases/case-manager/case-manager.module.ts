@@ -19,11 +19,6 @@ import {
 } from '../../cases/schemas/case_manager_notes.schema';
 
 import {
-  CaseDocumentEntity,
-  CaseDocumentSchema,
-} from '../../cases/schemas/case_documents.schema';
-
-import {
   CaseVersion,
   CaseVersionSchema,
 } from '../../cases/schemas/case_versions.schema';
@@ -48,6 +43,7 @@ import {
   CaseChangeSet,
   CaseChangeSetSchema,
 } from '../../cases/schemas/case_changesets.schema';
+import { CaseFilesModule } from '../case-files/case-files.module';
 import { MailModule } from '../../mail/mail.module';
 import { AgreementModule } from '../../agreement/agreement.module';
 import { CaseManagerController } from './case-manager.controller';
@@ -57,6 +53,7 @@ import { CaseInactivityReminderService } from './case-inactivity-reminder.servic
 
 @Module({
   imports: [
+    CaseFilesModule,
     MailModule,
     AgreementModule,
     MongooseModule.forFeature([
@@ -73,11 +70,6 @@ import { CaseInactivityReminderService } from './case-inactivity-reminder.servic
       {
         name: CaseManagerNote.name,
         schema: CaseManagerNoteSchema,
-      },
-
-      {
-        name: CaseDocumentEntity.name,
-        schema: CaseDocumentSchema,
       },
 
       {

@@ -23,7 +23,7 @@ import { Lawyer } from '../schemas/lawyer.schema';
 import { ReturnDraftDto } from './dto/return-draft.dto';
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
 import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
-import { caseLawyerIds } from '../case-access.util';
+import { LawyerSide, caseLawyerIds } from '../case-access.util';
 import { CreateNoteDto } from './dto/create-note.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
@@ -31,9 +31,8 @@ import {
   CaseManagerNote,
 } from '../../cases/schemas/case_manager_notes.schema';
 
-import {
-  CaseDocumentEntity,
-} from '../../cases/schemas/case_documents.schema';
+import { DocumentCategory } from '../../cases/schemas/case_documents.schema';
+import { CaseFilesService } from '../case-files/case-files.service';
 
 import {
   CaseVersion,
@@ -77,8 +76,7 @@ export class CaseManagerService {
     @InjectModel(CaseManagerNote.name)
     private readonly noteModel: Model<CaseManagerNote>,
 
-    @InjectModel(CaseDocumentEntity.name)
-    private readonly documentModel: Model<CaseDocumentEntity>,
+    private readonly caseFiles: CaseFilesService,
 
     @InjectModel(CaseVersion.name)
     private readonly versionModel: Model<CaseVersion>,
@@ -785,9 +783,11 @@ export class CaseManagerService {
       );
     }
 
-    // Kept with the case documents, like the other files the case manager
-    // attaches (it used to be discarded, and only the flag set).
-    await this.uploadDocument(caseId, file, userId);
+    // Stored before the flag is set: no file, no confirmation.
+    await this.uploadDocument(caseId, file, userId, {
+      category: DocumentCategory.COUPLE_CONFIRMATION,
+      side: 'P1',
+    });
 
     c.p1Confirmed = true;
 
@@ -832,9 +832,11 @@ export class CaseManagerService {
       );
     }
 
-    // Kept with the case documents, like the other files the case manager
-    // attaches (it used to be discarded, and only the flag set).
-    await this.uploadDocument(caseId, file, userId);
+    // Stored before the flag is set: no file, no confirmation.
+    await this.uploadDocument(caseId, file, userId, {
+      category: DocumentCategory.COUPLE_CONFIRMATION,
+      side: 'P2',
+    });
 
     c.p2Confirmed = true;
 
@@ -1230,40 +1232,14 @@ export class CaseManagerService {
   }
   async uploadDocument(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
+    about: { category?: DocumentCategory; side?: LawyerSide } = {},
   ) {
-    if (!file) {
-      throw new BadRequestException('No file provided for upload');
-    }
-
-    const safeName = file?.filename ?? file?.originalname ?? ('document-' + Date.now());
-    const originalName = file?.originalname ?? safeName;
-    const fileUrl = file?.path ?? file?.location ?? file?.filename ?? originalName;
-
-    const document =
-      await this.documentModel.create({
-        caseId:
-          new Types.ObjectId(caseId),
-
-        fileName:
-          safeName,
-
-        originalName:
-          originalName,
-
-        mimeType:
-          file?.mimetype || 'application/octet-stream',
-
-        fileSize:
-          file?.size || 0,
-
-        fileUrl:
-          fileUrl,
-
-        uploadedBy:
-          new Types.ObjectId(userId),
-      });
+    const document = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.CM_ATTACHMENT,
+      ...about,
+    });
 
     this.recordAudit({
       caseId,
@@ -1273,7 +1249,7 @@ export class CaseManagerService {
       entityType: 'CaseDocument',
       entityId: (document as any)._id,
       stage: 'Case documents',
-      notes: originalName,
+      notes: document.originalName,
     });
 
     await this.createTimelineEntry(
@@ -1285,32 +1261,24 @@ export class CaseManagerService {
     return document;
   }
 
-  async getDocuments(
-    caseId: string,
-  ) {
-    return this.documentModel
-      .find({
-        caseId:
-          new Types.ObjectId(caseId),
-      })
-      .sort({
-        createdAt: -1,
-      })
-      .populate('uploadedBy');
+  getDocuments(caseId: string, actor: any) {
+    return this.caseFiles.list(caseId, actor);
+  }
+
+  openDocument(caseId: string, documentId: string, actor: any) {
+    return this.caseFiles.open(caseId, documentId, actor);
   }
 
   async deleteDocument(
     caseId: string,
     documentId: string,
-    userId: string,
+    actor: any,
   ) {
-    await this.documentModel.findByIdAndDelete(
-      documentId,
-    );
+    await this.caseFiles.remove(caseId, documentId, actor);
 
     await this.createAuditLog(
       caseId,
-      userId,
+      actor.id,
       'DOCUMENT_DELETED',
     );
 

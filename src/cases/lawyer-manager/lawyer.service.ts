@@ -9,7 +9,7 @@ import {
 import { InjectModel } from '@nestjs/mongoose';
 import { AuditLogService } from '../../common/audit-log/audit-log.service';
 import { AuditAction, AuditModule } from '../../common/audit-log/enum/audit-action.enum';
-import { assignedLawyerFilter } from '../case-access.util';
+import { LawyerSide, assignedLawyerFilter } from '../case-access.util';
 import { sideFor, toAssignmentRow } from './lawyer-assignment';
 import mongoose from 'mongoose';
 
@@ -53,9 +53,8 @@ import {
   CaseManagerNote,
 } from '../../cases/schemas/case_manager_notes.schema';
 
-import {
-  CaseDocumentEntity,
-} from '../../cases/schemas/case_documents.schema';
+import { DocumentCategory } from '../../cases/schemas/case_documents.schema';
+import { CaseFilesService } from '../case-files/case-files.service';
 
 import {
   CaseVersion,
@@ -143,9 +142,7 @@ export class LawyerService {
     // DOCUMENTS
     // ===================================================
 
-    @InjectModel(CaseDocumentEntity.name)
-    private readonly documentModel:
-      Model<CaseDocumentEntity>,
+    private readonly caseFiles: CaseFilesService,
 
     // ===================================================
     // VERSIONS
@@ -1078,6 +1075,7 @@ export class LawyerService {
 
     // Don't accidentally change relationships
     delete (payload as any).user;
+    delete (payload as any).userId;
     delete (payload as any).company;
 
     Object.assign(
@@ -1666,7 +1664,7 @@ export class LawyerService {
 
   async completeP1ILA(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
   ) {
     const c =
@@ -1679,6 +1677,12 @@ export class LawyerService {
       );
     }
 
+    // Stored before the step is completed: no file, no ILA.
+    const evidence = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.ILA_EVIDENCE,
+      side: 'P1',
+    });
+
     const wasConfirmed = Boolean(c.p1ILACompleted);
     c.p1ILACompleted =
       true;
@@ -1687,8 +1691,7 @@ export class LawyerService {
       new Date();
 
     c.p1ILAFile =
-      file?.path ??
-      file?.filename;
+      String(evidence._id);
 
     await c.save();
 
@@ -1703,7 +1706,7 @@ export class LawyerService {
       userId,
       AuditAction.ILA_COMPLETED,
       `Independent legal advice confirmed for ${await this.sideLabel(c, 'P1')}. ` +
-        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+        `Evidence: ${evidence.originalName}`,
       {
         stage: 'Independent legal advice',
         changedFields: {
@@ -1721,7 +1724,7 @@ export class LawyerService {
 
   async completeP2ILA(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
   ) {
     const c =
@@ -1734,6 +1737,12 @@ export class LawyerService {
       );
     }
 
+    // Stored before the step is completed: no file, no ILA.
+    const evidence = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.ILA_EVIDENCE,
+      side: 'P2',
+    });
+
     const wasConfirmed = Boolean(c.p2ILACompleted);
     c.p2ILACompleted =
       true;
@@ -1742,8 +1751,7 @@ export class LawyerService {
       new Date();
 
     c.p2ILAFile =
-      file?.path ??
-      file?.filename;
+      String(evidence._id);
 
     await c.save();
 
@@ -1758,7 +1766,7 @@ export class LawyerService {
       userId,
       AuditAction.ILA_COMPLETED,
       `Independent legal advice confirmed for ${await this.sideLabel(c, 'P2')}. ` +
-        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+        `Evidence: ${evidence.originalName}`,
       {
         stage: 'Independent legal advice',
         changedFields: {
@@ -1946,7 +1954,7 @@ export class LawyerService {
 
   async finalP1Confirmation(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
   ) {
     const c =
@@ -1958,6 +1966,11 @@ export class LawyerService {
         'Case not found',
       );
     }
+
+    const evidence = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.FINAL_CONFIRMATION,
+      side: 'P1',
+    });
 
     const wasConfirmed = Boolean(c.finalP1Confirmed);
     c.finalP1Confirmed =
@@ -1973,7 +1986,7 @@ export class LawyerService {
       userId,
       AuditAction.FINAL_CONFIRMATION,
       `Final acknowledgement recorded for ${await this.sideLabel(c, 'P1')}. ` +
-        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+        `Evidence: ${evidence.originalName}`,
       {
         stage: 'Final client confirmation',
         changedFields: {
@@ -1991,7 +2004,7 @@ export class LawyerService {
 
   async finalP2Confirmation(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
   ) {
     const c =
@@ -2003,6 +2016,11 @@ export class LawyerService {
         'Case not found',
       );
     }
+
+    const evidence = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.FINAL_CONFIRMATION,
+      side: 'P2',
+    });
 
     const wasConfirmed = Boolean(c.finalP2Confirmed);
     c.finalP2Confirmed =
@@ -2018,7 +2036,7 @@ export class LawyerService {
       userId,
       AuditAction.FINAL_CONFIRMATION,
       `Final acknowledgement recorded for ${await this.sideLabel(c, 'P2')}. ` +
-        `Evidence: ${file?.originalname || file?.filename || 'no file attached'}`,
+        `Evidence: ${evidence.originalName}`,
       {
         stage: 'Final client confirmation',
         changedFields: {
@@ -2130,44 +2148,14 @@ export class LawyerService {
 
   async uploadDocument(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
+    side: LawyerSide | null,
   ) {
-    if (!file) {
-      throw new BadRequestException(
-        'File is required',
-      );
-    }
-
-    const document =
-      await this.documentModel.create({
-        caseId:
-          new Types.ObjectId(
-            caseId,
-          ),
-
-        fileName:
-          file.filename ??
-          file.originalname,
-
-        originalName:
-          file.originalname,
-
-        mimeType:
-          file.mimetype,
-
-        fileSize:
-          file.size,
-
-        fileUrl:
-          file.path ??
-          file.filename,
-
-        uploadedBy:
-          new Types.ObjectId(
-            userId,
-          ),
-      });
+    const document = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.LEGAL_DOCUMENT,
+      side,
+    });
 
     await this.createTimelineEntry(
       caseId,
@@ -2179,41 +2167,29 @@ export class LawyerService {
       { _id: new Types.ObjectId(caseId) },
       userId,
       AuditAction.DOCUMENT_UPLOADED,
-      `Supporting document uploaded: ${file.originalname || file.filename} ` +
-        `(${file.mimetype || 'unknown type'}, attachment ${String(document._id)})`,
+      `Supporting document uploaded: ${document.originalName} ` +
+        `(${document.mimeType}, attachment ${String(document._id)})`,
       { stage: 'Documents', entityType: 'CaseDocument', entityId: document._id },
     );
 
     return document;
   }
 
-  async documents(
-    caseId: string,
-  ) {
-    return this.documentModel
-      .find({
-        caseId:
-          new Types.ObjectId(
-            caseId,
-          ),
-      })
-      .sort({
-        createdAt: -1,
-      })
-      .populate(
-        'uploadedBy',
-      );
+  documents(caseId: string, actor: any) {
+    return this.caseFiles.list(caseId, actor);
+  }
+
+  openDocument(caseId: string, documentId: string, actor: any) {
+    return this.caseFiles.open(caseId, documentId, actor);
   }
 
   async deleteDocument(
     caseId: string,
     documentId: string,
-    userId: string,
+    actor: any,
   ) {
-    const removed: any = await this.documentModel
-      .findByIdAndDelete(
-        documentId,
-      );
+    const userId: string = actor.id;
+    const removed = await this.caseFiles.remove(caseId, documentId, actor);
 
     await this.createAuditLog(
       caseId,
