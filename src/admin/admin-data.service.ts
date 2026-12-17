@@ -11,7 +11,8 @@ import { S3Service } from '../common/s3.service';
  * record that no longer exists:
  *   case          every document in any collection that carries its caseId
  *                 (versions, locks, notes, documents, timeline, audit and
- *                 status history, invites, payments, security events...);
+ *                 status history, invites, payments, security events...),
+ *                 and the uploaded files behind its documents;
  *                 accounts that pointed at it are reset to "no case".
  *                 With deleteAccounts, the clients on it (Partner 1 and
  *                 Partner 2) are deleted too, so their emails can register
@@ -294,6 +295,15 @@ export class AdminDataService {
 
     // 1. Cases (and everything that carries their caseId).
     if (plan.caseIds.length) {
+      // The files themselves, while their records still say where they are.
+      const files = await this.col('case_documents')
+        .find({ caseId: { $in: plan.caseIds }, fileKey: { $ne: null } }, { projection: { fileKey: 1 } })
+        .toArray();
+      for (const f of files as any[]) {
+        await this.s3Service.deleteFromBucket(f.fileKey).catch((err) =>
+          this.logger.warn(`Could not delete ${f.fileKey} from S3: ${err?.message}`),
+        );
+      }
       const filter = { $or: [{ caseId: { $in: plan.caseIds } }, { caseId: { $in: plan.caseIds.map(String) } }, { case: { $in: plan.caseIds } }] };
       for (const name of (await this.connection.db!.listCollections().toArray()).map((c) => c.name)) {
         if (name === 'cases' || name === 'users' || name.startsWith('system.')) continue;
