@@ -27,11 +27,6 @@ import {
 } from '../schemas/case_manager_notes.schema';
 
 import {
-  CaseDocumentEntity,
-  CaseDocumentSchema,
-} from '../schemas/case_documents.schema';
-
-import {
   CaseVersion,
   CaseVersionSchema,
 } from '../schemas/case_versions.schema';
@@ -63,6 +58,7 @@ import { LawyerController } from './lawyer.controller';
 import { LawyerCaseGuard } from './lawyer-case.guard';
 import { LawyerProfileService } from './lawyer-profile.service';
 import { S3Module } from '../../s3/s3.module';
+import { CaseFilesModule } from '../case-files/case-files.module';
 @Module({
   imports: [
     MongooseModule.forFeature([
@@ -87,10 +83,6 @@ import { S3Module } from '../../s3/s3.module';
         schema: CaseManagerNoteSchema,
       },
       {
-        name: CaseDocumentEntity.name,
-        schema: CaseDocumentSchema,
-      },
-      {
         name: CaseVersion.name,
         schema: CaseVersionSchema,
       },
@@ -112,6 +104,7 @@ import { S3Module } from '../../s3/s3.module';
       },
     ]),
     S3Module,
+    CaseFilesModule,
   ],
 
   controllers: [
