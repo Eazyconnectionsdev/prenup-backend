@@ -5,6 +5,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 
 import { InjectModel } from '@nestjs/mongoose';
@@ -24,6 +25,7 @@ import { ReturnDraftDto } from './dto/return-draft.dto';
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
 import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
 import { LawyerSide, caseLawyerIds } from '../case-access.util';
+import { SAME_FIRM_FOR_STAFF, assertDifferentFirm, firmIdOf } from '../lawyer-firm';
 import { CreateNoteDto } from './dto/create-note.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
@@ -738,25 +740,68 @@ export class CaseManagerService {
   // COUPLE APPROVALS
   // ====================================================
 
+  /**
+   * Emails both partners asking them to confirm their information; a reply
+   * goes to the case manager, who uploads it as that partner's confirmation
+   * document. The case records when it was last asked and by whom. Nothing is
+   * recorded when no email could be sent, so the case manager can try again.
+   */
   async requestCoupleApproval(
     caseId: string,
     userId: string,
+    message?: string | null,
   ) {
+    const c = await this.caseModel
+      .findById(caseId)
+      .select('owner invitedUser invitedEmail partnerInviteDetails assignedCaseManager caseNumber')
+      .lean()
+      .exec();
+    if (!c) throw new NotFoundException('Case not found');
+
+    const { sent, failed } = await this.mailService.sendCoupleConfirmationRequest(c, {
+      message,
+      actorId: userId,
+    });
+    if (!sent.length) {
+      throw new ServiceUnavailableException(
+        'The email to the partners could not be sent. Please try again.',
+      );
+    }
+
+    const requestedAt = new Date();
+    await this.caseModel
+      .updateOne(
+        { _id: c._id },
+        {
+          $set: {
+            coupleApprovalRequestedAt: requestedAt,
+            coupleApprovalRequestedBy: Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : null,
+          },
+        },
+      )
+      .exec();
+
+    const notes =
+      (failed.length
+        ? `Asked to confirm their information by email; ${failed.length} of ${sent.length + failed.length} emails could not be sent`
+        : 'Both partners asked to confirm their information by email') +
+      (message?.trim() ? `\nMessage: ${message.trim()}` : '');
     this.recordAudit({
       caseId,
       userId,
       action: AuditAction.COUPLE_APPROVAL_REQUESTED,
       stage: 'Couple confirmation',
-      notes: 'Both partners asked to confirm',
+      notes,
     });
 
     await this.createTimelineEntry(
       caseId,
       userId,
       'COUPLE_APPROVAL_REQUESTED',
+      notes,
     );
 
-    return { success: true };
+    return { success: true, requestedAt, sent: sent.length, failed: failed.length };
   }
 
   async uploadP1Confirmation(
@@ -969,6 +1014,7 @@ export class CaseManagerService {
     if (lawyer.status === 'unavailable' || lawyer.status === 'archived') {
       throw new BadRequestException('This lawyer is not taking cases at the moment.');
     }
+    await assertDifferentFirm(this.lawyerModel, lawyer, current[other], SAME_FIRM_FOR_STAFF);
     const previous: any = before ? await this.lawyerModel.findById(before).lean() : null;
 
     const lawyerObjId = new Types.ObjectId(dto.lawyerId);
@@ -1074,6 +1120,9 @@ export class CaseManagerService {
       throw new BadRequestException(
         'Lawyer not found',
       );
+    }
+    if (firmIdOf(p1Lawyer) && firmIdOf(p1Lawyer) === firmIdOf(p2Lawyer)) {
+      throw new BadRequestException('The two lawyers must be from different firms.');
     }
 
 

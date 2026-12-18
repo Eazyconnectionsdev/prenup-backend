@@ -19,6 +19,7 @@ import { AgreementService } from './agreement.service';
 
 import { JwtAuthGuard } from '../common/jwt-auth.guard';
 import { CompareVersionsDto } from './dto/compare-versions.dto';
+import { CHECKIN_UPLOAD } from '../common/upload-rules';
 
 @Controller('agreement/:caseId/document')
 export class AgreementController {
@@ -54,13 +55,17 @@ export class AgreementController {
 
   @UseGuards(JwtAuthGuard)
   @Post('lawyer/checkin')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(FileInterceptor('file', CHECKIN_UPLOAD))
   async checkIn(
     @Param('caseId') caseId: string,
     @UploadedFile() file: Express.Multer.File,
     @Body('amendmentSummary') amendmentSummaryRaw: string,
     @Req() req,
   ) {
+    // Without a file there is nothing to check in (this used to fail with 500).
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Choose the agreement file (.docx) to check in.');
+    }
 
     return this.agreementService.lawyerCheckIn(
       caseId,

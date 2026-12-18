@@ -51,6 +51,7 @@ import { PartnerInviteService } from './partner-invite.service';
 import { AgreementService } from '../agreement/agreement.service';
 import { generateCaseNumber } from '../utils/case-number.util';
 import { canViewCase, caseLawyerIds, isStaffRole } from './case-access.util';
+import { SAME_FIRM_FOR_COUPLE, assertDifferentFirm } from './lawyer-firm';
 import { assertCmMayAct } from './case-manager/cm-action.guard';
 import {
   assertNoOtherPaidCase,
@@ -62,6 +63,7 @@ import {
 } from './case-roles';
 import { buildCaseStageStatus } from './case-stage-status';
 import { applyCeremonyTiming } from './ceremony-timing';
+import { assertQuestionnaireShape } from './questionnaire-shape';
 import {
   PAYMENT_CURRENCY,
   chosenAgreementType,
@@ -1560,7 +1562,9 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
 
     c.partnerInvited = true;
 
-    c.inviteToken = token;
+    // Kept as a hash only, like the invite record's tokenHash: the link in the
+    // email is the only copy of the token (checked in AuthService.acceptInvite).
+    c.inviteToken = `sha256:${PartnerInviteService.hashToken(token)}`;
 
     c.inviteTokenExpires = expires;
 
@@ -1728,6 +1732,9 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
 
     const config = this.STEP_MAP[stepName as keyof typeof this.STEP_MAP];
     if (!config) throw new BadRequestException('Invalid step');
+
+    // Only a plain set of answers of a sensible size is stored.
+    assertQuestionnaireShape(data);
 
     const isOwner = c.owner?.toString() === actorId.toString();
     const isInvited = c.invitedUser?.toString() === actorId.toString();
@@ -2646,6 +2653,14 @@ async rejectCaseByUser(
         'Your partner has already chosen this solicitor. Each of you must instruct a different, independent solicitor.',
       );
     }
+    // Not only a different solicitor: one from a different firm.
+    const { p1: lawyerP1, p2: lawyerP2 } = caseLawyerIds(c as any);
+    await assertDifferentFirm(
+      this.lawyerModel,
+      lawyer,
+      slot === 'preQuestionnaireUser1' ? lawyerP2 : lawyerP1,
+      SAME_FIRM_FOR_COUPLE,
+    );
 
     if (!c[slot]) c[slot] = this.makeEmptyPreQuestionnaire() as any;
 

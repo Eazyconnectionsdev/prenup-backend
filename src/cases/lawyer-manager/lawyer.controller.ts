@@ -34,6 +34,13 @@ import { ChangeMyPasswordDto, UpdateMyLawyerProfileDto } from './dto/update-my-l
 
 import { CreateNoteDto } from '../case-manager/dto/create-note.dto';
 import { CreateVersionDto } from '../case-manager/dto/create-version.dto';
+import { AGREEMENT_UPLOAD, PHOTO_UPLOAD } from '../../common/upload-rules';
+
+/**
+ * Who may use the lawyer portal's own routes (dashboard, case lists, "my
+ * profile"). Clients are refused: these answer with the caller's lawyer work.
+ */
+const LAWYER_PORTAL_ROLES = ['lawyer', 'admin', 'superadmin', 'case_manager'];
 
 @Controller('lawyer')
 // Routes with a :caseId are limited to staff and the lawyer assigned to that case.
@@ -79,7 +86,7 @@ export class LawyerController {
   )
   @UseGuards(RolesGuard)
   @UseInterceptors(
-    FileInterceptor('photo'),
+    FileInterceptor('photo', PHOTO_UPLOAD),
   )
   @Post('manage')
   async createLawyer(
@@ -259,6 +266,8 @@ export class LawyerController {
   // DASHBOARD
   // =====================================================
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('dashboard')
   async dashboard(
     @Req() req,
@@ -270,6 +279,8 @@ export class LawyerController {
     );
   }
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('dashboard/stages')
   async stageSummary(
     @Req() req,
@@ -286,6 +297,8 @@ export class LawyerController {
    * dashboard cards drill down into (`/lawyer/assigned-cases?status=...`).
    * Declared before the `:caseId` routes so the path is not read as a case id.
    */
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('dashboard/stages/:status/cases')
   async stageCases(
     @Req() req,
@@ -303,6 +316,8 @@ export class LawyerController {
   // COMPLETED
   // =====================================================
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('completed/list')
   async completedCases(
     @Req() req,
@@ -325,6 +340,8 @@ export class LawyerController {
    * counts from this response. `?scope=active|completed|all` or
    * `?status=LAWYER_REVIEW,LAWYER_ILA_PENDING` narrows it server-side.
    */
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('cases')
   async myCases(
     @Req() req,
@@ -343,6 +360,8 @@ export class LawyerController {
   // MY ASSIGNMENTS (dashboard, Active Cases, Archived Cases)
   // =====================================================
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('assignments')
   async assignments(
     @Req() req,
@@ -358,6 +377,8 @@ export class LawyerController {
 
   // ----- The signed-in lawyer's own profile (lawyer portal profile window) -----
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('me/profile')
   async myProfile(
     @Req() req,
@@ -369,6 +390,8 @@ export class LawyerController {
     );
   }
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Patch('me/profile')
   async updateMyProfile(
     @Req() req,
@@ -378,6 +401,8 @@ export class LawyerController {
     return this.lawyerProfile.updateMine(user.id, body);
   }
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Post('me/password')
   async changeMyPassword(
     @Req() req,
@@ -387,6 +412,8 @@ export class LawyerController {
     return this.lawyerProfile.changePassword(user.id, body);
   }
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Post('me/photo')
   @UseInterceptors(FileInterceptor('photo', { limits: { fileSize: MAX_MY_PHOTO_BYTES } }))
   async setMyPhoto(
@@ -397,6 +424,8 @@ export class LawyerController {
     return this.lawyerProfile.setPhoto(user.id, file);
   }
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Get('me/photo')
   async getMyPhoto(
     @Req() req,
@@ -408,6 +437,8 @@ export class LawyerController {
     return new StreamableFile(photo.buffer);
   }
 
+  @Roles(...LAWYER_PORTAL_ROLES)
+  @UseGuards(RolesGuard)
   @Delete('me/photo')
   async removeMyPhoto(
     @Req() req,
@@ -822,7 +853,7 @@ export class LawyerController {
   @UseGuards(LawyerActionGuard)
   @LawyerAction('casework')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', AGREEMENT_UPLOAD),
   )
   async uploadAgreement(
     @Req() req,
