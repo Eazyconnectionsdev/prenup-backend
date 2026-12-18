@@ -208,6 +208,45 @@ export function buildCoupleCaseManagerAssignedEmail(p: {
 }
 
 // ---------------------------------------------------------------------------
+// Case manager asks both partners to confirm their information (to each
+// partner). A reply goes to the case manager, who files each partner's
+// confirmation on the case before approving it.
+// ---------------------------------------------------------------------------
+export function buildCoupleConfirmationRequestEmail(p: {
+  firstName?: string | null;
+  caseId: string;
+  managerName?: string | null;
+  message?: string | null;
+  dashboardUrl: string;
+}) {
+  const named = nameCase(p.managerName);
+  const who = named ? `${named}, your Case Manager,` : 'Your Case Manager';
+  const message = String(p.message ?? '').trim();
+  const subject = `Action Required: Please Confirm Your Information – Case ${p.caseId}`;
+  const ask =
+    'Please check the information you have given, then reply to this email to confirm that it is complete and correct, ' +
+    'or to tell your Case Manager what needs to change. Your Case Manager needs a confirmation from each of you before your case can move on to the lawyers.';
+  const text =
+    `${hello(p.firstName)}\n\n` +
+    `${who} has reviewed Case ${p.caseId} and asks you and your partner to confirm your information.` +
+    notesText('Message from your Case Manager', message) +
+    `\n\n${ask}\n\nReview your information: ${p.dashboardUrl}\n\n${SIGN_OFF_TEXT}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'Confirmation Required',
+    heading: 'Please Confirm Your Information',
+    icon: '✅',
+    body: `${helloHtml(p.firstName)}<br/><br/>
+           ${esc(who)} has reviewed <strong>Case ${esc(p.caseId)}</strong> and asks you and your partner to confirm your information.`,
+    highlightBox: notesBox('Message from your Case Manager', message, 'info'),
+    highlightBoxes: [{ title: 'What you need to do', content: esc(ask), type: 'info' }],
+    ctaLabel: 'Review Your Information',
+    ctaUrl: p.dashboardUrl,
+    footerNote: 'Reply to this email to send your confirmation straight to your Case Manager.',
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
 // Case manager returned the case for corrections (to each partner)
 // ---------------------------------------------------------------------------
 export function buildCaseReturnedForCorrectionsEmail(p: {

@@ -998,11 +998,17 @@ export class AdminService implements OnModuleInit {
       throw new BadRequestException('Invalid user ID');
     }
 
-    const value = (jurisdiction || primaryJurisdiction || 'England').trim();
+    const raw = jurisdiction || primaryJurisdiction || 'England';
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new BadRequestException('Invalid jurisdiction');
+    }
+    const value = raw.trim();
 
+    // Only a case manager account has a jurisdiction; any other account (a
+    // client, a lawyer, an admin) is left alone.
     const user = await this.userModel
-      .findByIdAndUpdate(
-        userId,
+      .findOneAndUpdate(
+        { _id: userId, role: 'case_manager' },
         {
           $set: {
             jurisdiction: value,
@@ -1016,6 +1022,9 @@ export class AdminService implements OnModuleInit {
       .exec();
 
     if (!user) {
+      if (await this.userModel.exists({ _id: userId })) {
+        throw new BadRequestException('This account is not a case manager.');
+      }
       throw new NotFoundException('Case manager not found');
     }
 

@@ -33,6 +33,8 @@ import { ReturnDraftDto } from './dto/return-draft.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
 import { CreateNoteDto } from './dto/create-note.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
+import { AGREEMENT_UPLOAD } from '../../common/upload-rules';
+import { RequestCoupleApprovalDto } from './dto/request-couple-approval.dto';
 
 @Controller('case-manager')
 // Every route here acts on any case (list, approve, assign lawyers, return to
@@ -174,12 +176,14 @@ export class CaseManagerController {
   async requestCoupleApproval(
     @Req() req,
     @Param('caseId') caseId: string,
+    @Body() dto: RequestCoupleApprovalDto,
   ) {
     const user = this.ensureUser(req);
 
     return this.caseManagerService.requestCoupleApproval(
       caseId,
       user.id,
+      dto?.emailMessage,
     );
   }
 
@@ -460,7 +464,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('review')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', AGREEMENT_UPLOAD),
   )
   async uploadAgreement(
     @Req() req,

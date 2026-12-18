@@ -87,22 +87,26 @@ async function bootstrap() {
     const globalPrefix = process.env.GLOBAL_PREFIX || 'api';
     app.setGlobalPrefix(globalPrefix);
 
-    const swaggerConfig = new DocumentBuilder()
-      .setTitle('Prenup API')
-      .setDescription('Prenup backend APIs')
-      .setVersion('1.0')
-      .addBearerAuth(
-        {
-          type: 'http',
-          scheme: 'bearer',
-          bearerFormat: 'JWT',
-        },
-        'bearer-jwt',
-      )
-      .build();
+    // The API documentation page (/api/docs) lists every route. It is for
+    // developers, so the live server does not serve it.
+    if (!isProd) {
+      const swaggerConfig = new DocumentBuilder()
+        .setTitle('Prenup API')
+        .setDescription('Prenup backend APIs')
+        .setVersion('1.0')
+        .addBearerAuth(
+          {
+            type: 'http',
+            scheme: 'bearer',
+            bearerFormat: 'JWT',
+          },
+          'bearer-jwt',
+        )
+        .build();
 
-    const document = SwaggerModule.createDocument(app, swaggerConfig);
-    SwaggerModule.setup(`${globalPrefix}/docs`, app, document);
+      const document = SwaggerModule.createDocument(app, swaggerConfig);
+      SwaggerModule.setup(`${globalPrefix}/docs`, app, document);
+    }
 
     await app.listen(port, host);
     console.log(`Server running on ${await app.getUrl()}`);

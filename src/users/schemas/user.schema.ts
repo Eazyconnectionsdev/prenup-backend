@@ -84,6 +84,10 @@ export class User {
   @Prop({ type: Date, default: null, select: false })
   emailVerificationOtpExpires?: Date | null;
 
+  // How many times the current emailed code has been tried (AuthService allows 5).
+  @Prop({ type: Number, default: 0, select: false })
+  emailVerificationOtpAttempts?: number;
+
   /**
    * Account on/off switch. `false` blocks sign-in and every authenticated
    * request; accounts without the field count as active.
