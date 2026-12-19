@@ -50,6 +50,7 @@ import { CaseManagerController } from './case-manager.controller';
 import { CaseManagerService } from './case-manager.service';
 import { CaseAutoArchiveService } from './case-auto-archive.service';
 import { CaseInactivityReminderService } from './case-inactivity-reminder.service';
+import { UnassignedCaseAlertService } from './unassigned-case-alert.service';
 
 @Module({
   imports: [
@@ -107,12 +108,14 @@ import { CaseInactivityReminderService } from './case-inactivity-reminder.servic
     CaseManagerService,
     CaseAutoArchiveService,
     CaseInactivityReminderService,
+    UnassignedCaseAlertService,
   ],
 
   exports: [
     CaseManagerService,
     CaseAutoArchiveService,
     CaseInactivityReminderService,
+    UnassignedCaseAlertService,
   ],
 })
 export class CaseManagerModule {}

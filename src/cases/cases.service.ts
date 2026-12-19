@@ -30,6 +30,7 @@ import {
   PartnerReviewStatus,
   MutualApprovalStatus,
   ReviewTimelineEntry,
+  CASE_PRIORITIES,
 } from './schemas/case.schema';
 
 import { Lawyer, LawyerDocument } from './schemas/lawyer.schema';
@@ -52,7 +53,7 @@ import { AgreementService } from '../agreement/agreement.service';
 import { generateCaseNumber } from '../utils/case-number.util';
 import { canViewCase, caseLawyerIds, isStaffRole } from './case-access.util';
 import { SAME_FIRM_FOR_COUPLE, assertDifferentFirm } from './lawyer-firm';
-import { assertCmMayAct } from './case-manager/cm-action.guard';
+import { assertCmMayAct, assertNotAnotherCasesManager } from './case-manager/cm-action.guard';
 import {
   assertNoOtherPaidCase,
   claimInitialPayment,
@@ -62,7 +63,8 @@ import {
   setAsideDuplicateDrafts,
 } from './case-roles';
 import { buildCaseStageStatus } from './case-stage-status';
-import { applyCeremonyTiming } from './ceremony-timing';
+import { applyCeremonyTiming, ceremonyTimingStatus, CEREMONY_BLOCKED_MESSAGE } from './ceremony-timing';
+import { applyPaymentPriority } from './ceremony-priority';
 import { assertQuestionnaireShape } from './questionnaire-shape';
 import {
   PAYMENT_CURRENCY,
@@ -1087,6 +1089,8 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     // The payer is Partner 1 from now on (case-roles.ts). The audit trail
     // records who that is (and any swap) from the case save itself
     // (MAIN_APPLICANT_DESIGNATED, case-tracking.plugin.ts).
+    // A ceremony the couple acknowledged as close makes the case High priority.
+    const closeCeremony = applyPaymentPriority(c);
     try {
       await establishCaseRoles(roleModels, c, String(userId));
       await c.save();
@@ -1095,6 +1099,11 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       throw err;
     }
     await releasePaymentClaim(roleModels, String(c._id));
+    if (closeCeremony) {
+      void this.mailService
+        .sendCeremonyApproachingToCaseManagers(c, closeCeremony)
+        .catch((err) => console.error('Failed to tell the case managers about a close ceremony', err));
+    }
     const setAside = await setAsideDuplicateDrafts(roleModels, c);
     if (setAside) {
       this.recordAudit({
@@ -1393,7 +1402,12 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
   async completeOnboarding(
     caseId: string,
     userId: string,
-    dto: { agreementType: string; residesInUK: boolean; },
+    dto: {
+      agreementType: string;
+      residesInUK: boolean;
+      ceremonyDate?: string;
+      ceremonyTimingAcknowledged?: boolean;
+    },
   ) {
     if (!Types.ObjectId.isValid(caseId)) {
       throw new BadRequestException('Invalid case id');
@@ -1419,6 +1433,40 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     const prev = c.onboarding;
     const previousPick = prev?.pendingAgreementType ?? null;
 
+    // The planned ceremony date, when the service asks for it: the same rules
+    // as the questionnaire (ceremony-timing.ts). Within 28 days the couple
+    // cannot go on alone; 29-35 days needs the risk acknowledged. A payment
+    // for a case acknowledged this way marks it High priority.
+    const ceremonyDate = dto.ceremonyDate?.trim() || null;
+    const timing = ceremonyDate ? ceremonyTimingStatus(ceremonyDate) : null;
+    if (ceremonyDate && !timing) {
+      throw new BadRequestException('Enter a valid ceremony date.');
+    }
+    if (!paid && timing === 'UNDER_28_DAYS_BLOCKED') {
+      throw new BadRequestException(CEREMONY_BLOCKED_MESSAGE);
+    }
+    const acknowledged = timing === 'TIGHT_TIMELINE_ACK' && dto.ceremonyTimingAcknowledged === true;
+    if (!paid && timing === 'TIGHT_TIMELINE_ACK' && !acknowledged) {
+      throw new BadRequestException(
+        'Your ceremony is close: tick "I understand and would like to continue" to go on.',
+      );
+    }
+    // Once paid, a later visit to this screen does not change what was
+    // recorded at checkout.
+    const ceremony = paid
+      ? {
+          ceremonyDate: (prev as any)?.ceremonyDate ?? null,
+          ceremonyTimingStatus: (prev as any)?.ceremonyTimingStatus ?? null,
+          ceremonyTimingAcknowledged: (prev as any)?.ceremonyTimingAcknowledged ?? false,
+          ceremonyTimingAcknowledgedAt: (prev as any)?.ceremonyTimingAcknowledgedAt ?? null,
+        }
+      : {
+          ceremonyDate,
+          ceremonyTimingStatus: timing,
+          ceremonyTimingAcknowledged: acknowledged,
+          ceremonyTimingAcknowledgedAt: acknowledged ? new Date() : null,
+        };
+
     // Deliberately NOT `c.agreementType`. Choosing a service is not buying one:
     // the pick is held on the onboarding record and only becomes the case's
     // agreementType when the payment goes through (payForCase / markCasePaid).
@@ -1430,6 +1478,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       completedBy: prev?.completedBy ?? new Types.ObjectId(userId),
       residesInUK: dto.residesInUK,
       pendingAgreementType: paid ? null : dto.agreementType,
+      ...ceremony,
     } as any;
     await c.save();
 
@@ -2898,6 +2947,7 @@ async rejectCaseByUser(
         'Only the case owner, a case manager or an admin can remove the partner',
       );
     }
+    this.assertCaseManagerMayRemovePartner(c, actor);
     if (!c.invitedUser) {
       throw new BadRequestException('No partner is linked to this case');
     }
@@ -2987,6 +3037,28 @@ async rejectCaseByUser(
       returnedToDraft,
       previousStatus,
     };
+  }
+
+  /**
+   * A case manager may remove (or delete) Partner 2 only until they approve
+   * the case, and only on a case that is theirs or not yet assigned. After
+   * approval only an admin can.
+   */
+  private assertCaseManagerMayRemovePartner(c: any, actor: { id: string; role?: string }) {
+    if (actor.role !== 'case_manager') return;
+    assertNotAnotherCasesManager(c, actor);
+    const approved =
+      Boolean(c.cmApproved || c.approval?.caseManagerApproved) ||
+      ![
+        CaseWorkflowStatus.NOT_PAID,
+        CaseWorkflowStatus.DRAFT,
+        CaseWorkflowStatus.COUPLE_SUBMITTED,
+      ].includes(c.workflowStatus);
+    if (approved) {
+      throw new ForbiddenException(
+        'This case has been approved by the case manager, so only an admin can remove the partner now.',
+      );
+    }
   }
 
   // Puts a case back to Draft after its partner was removed: unlocks it and
@@ -3175,6 +3247,7 @@ async rejectCaseByUser(
     ) {
       throw new BadRequestException('The partner account cannot be deleted on a closed case');
     }
+    this.assertCaseManagerMayRemovePartner(c, actor);
 
     const { user, joined } = await this.findInviteeAccount(c);
     if (!user) {
@@ -3367,6 +3440,7 @@ async rejectCaseByUser(
     caseId: string,
     updateData: any,
     userId: string,
+    isStaff = false,
   ): Promise<CaseDocument> {
     if (!Types.ObjectId.isValid(caseId)) {
       throw new BadRequestException('Invalid case id');
@@ -3375,7 +3449,15 @@ async rejectCaseByUser(
     if (!c) throw new NotFoundException('Case not found');
 
     if (updateData.priority !== undefined) {
-      c.priority = String(updateData.priority).toUpperCase();
+      // Priority is how staff order their work: the couple cannot set it.
+      if (!isStaff) {
+        throw new ForbiddenException('Only a case manager or an admin can change the priority.');
+      }
+      const priority = String(updateData.priority).toUpperCase();
+      if (!CASE_PRIORITIES.includes(priority)) {
+        throw new BadRequestException(`Priority must be one of ${CASE_PRIORITIES.join(', ')}.`);
+      }
+      c.priority = priority;
     }
     if (updateData.title !== undefined) {
       c.title = updateData.title;

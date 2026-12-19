@@ -39,6 +39,9 @@ export class PartnerInviteDetails {
 export const PartnerInviteDetailsSchema =
   SchemaFactory.createForClass(PartnerInviteDetails);
 
+/** How urgent a case is for staff. New cases start LOW. */
+export const CASE_PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
+
 export const AGREEMENT_TYPES = [
   'prenup-marriage',
   'prenup-civil',
@@ -1104,6 +1107,11 @@ export class Case {
   })
   coupleApprovalRequestedBy?: Types.ObjectId | null;
 
+  // When staff were told the paid case (paidAt) still had no case manager
+  // after 3 hours (UnassignedCaseAlertService); sent once.
+  @Prop({ type: Date, default: null })
+  unassignedAlertSentAt?: Date | null;
+
   // =====================================================
   // LAWYERS
   // =====================================================
@@ -1140,13 +1148,8 @@ export class Case {
   // =====================================================
 
   @Prop({
-    enum: [
-      'LOW',
-      'MEDIUM',
-      'HIGH',
-      'URGENT',
-    ],
-    default: 'MEDIUM',
+    enum: CASE_PRIORITIES,
+    default: 'LOW',
   })
   priority!: string;
 

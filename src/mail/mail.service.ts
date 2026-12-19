@@ -19,6 +19,8 @@ import {
   buildCmPreLawyerCompletedEmail,
   buildCmReturnedForCorrectionsEmail,
   buildCmApprovedConfirmationEmail,
+  buildCmCeremonyApproachingEmail,
+  buildCaseStillUnassignedEmail,
 } from './templates/case-manager.templates';
 import {
   buildPartnerInviteEmail,
@@ -828,6 +830,88 @@ export class MailService implements OnModuleInit {
       caseUrl: this.staffCaseUrl(caseDoc, 'case_manager'),
     });
     await Promise.all(recipients.map((r) => this.sendRaw({ to: r.email!, ...mail }).catch(() => null)));
+  }
+
+  /**
+   * The case was paid for with the ceremony close, so it is High priority:
+   * the assigned case manager is told, or every active case manager when the
+   * case has none yet.
+   */
+  async sendCeremonyApproachingToCaseManagers(
+    caseDoc: any,
+    ceremony: { date: string; daysLeft: number | null },
+  ) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const [partner1, partner2] = await this.partnerNames(caseDoc);
+    const { recipients } = await this.caseManagerRecipientsFor(caseDoc);
+    if (!recipients.length) {
+      this.logger.warn(`Case ${caseId}: ceremony is close but there is no case manager to email`);
+      return;
+    }
+    const ceremonyDate = formatEmailDate(`${ceremony.date}T12:00:00Z`) || ceremony.date;
+    await Promise.all(
+      recipients.map((r) =>
+        this.sendRaw({
+          to: r.email!,
+          ...buildCmCeremonyApproachingEmail({
+            caseId,
+            partner1,
+            partner2,
+            caseUrl: this.staffCaseUrl(caseDoc, r.role),
+            ceremonyDate,
+            daysLeft: ceremony.daysLeft,
+          }),
+        }).catch(() => null),
+      ),
+    );
+  }
+
+  /**
+   * A paid case still has no case manager after `hours` hours: every active
+   * case manager and admin is told. Returns how many emails were sent.
+   */
+  async sendCaseStillUnassigned(caseDoc: any, hours: number): Promise<number> {
+    if (!caseDoc) return 0;
+    const staff = (await this.userModel
+      .find(
+        { role: { $in: ['case_manager', 'admin', 'superadmin'] }, active: { $ne: false } },
+        { email: 1, role: 1 },
+      )
+      .lean()
+      .exec()) as Array<{ email?: string; role?: string }>;
+    const seen = new Set<string>();
+    const to = staff.filter((s) => {
+      const email = s.email?.trim().toLowerCase();
+      if (!email || seen.has(email)) return false;
+      seen.add(email);
+      return true;
+    });
+    if (!to.length) {
+      this.logger.warn(`Case ${getDisplayCaseId(caseDoc)} has no case manager, and there is no staff member to email`);
+      return 0;
+    }
+    const caseId = getDisplayCaseId(caseDoc);
+    const [partner1, partner2] = await this.partnerNames(caseDoc);
+    const paidAt = formatEmailDate(caseDoc.paidAt);
+    const sent = await Promise.all(
+      to.map((s) =>
+        this.sendRaw({
+          to: s.email!.trim(),
+          ...buildCaseStillUnassignedEmail({
+            caseId,
+            partner1,
+            partner2,
+            caseUrl: this.staffCaseUrl(caseDoc, s.role),
+            hours,
+            paidAt,
+          }),
+        })
+          .then(() => true)
+          .catch(() => false),
+      ),
+    );
+    return sent.filter(Boolean).length;
   }
 
   /**
