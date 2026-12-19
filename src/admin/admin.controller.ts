@@ -27,6 +27,7 @@ import { CreateLawyerDto } from './dto/create-lawyer.dto';
 import { CreateLawyerDocumentDto } from './dto/create-lawyer-document.dto';
 import { CreateEnquiryDto } from './dto/create-enquiry.dto';
 import { CreateCaseManagerDto } from './dto/create-case-manager.dto';
+import { UpdateCaseManagerDto } from './dto/update-case-manager.dto';
 import { SecurityEventService } from '../tracking/security-event.service';
 import { pageParams } from '../common/paging';
 
@@ -416,6 +417,13 @@ export class AdminController {
     const user = this.ensureUser(req);
     if (!this.isAdmin(user)) throw new ForbiddenException('Admin only');
     return this.adminService.createCaseManager(body);
+  }
+
+  @Patch('case-managers/:id')
+  async updateCaseManager(@Req() req, @Param('id') id: string, @Body() body: UpdateCaseManagerDto) {
+    const user = this.ensureUser(req);
+    if (!this.isAdmin(user)) throw new ForbiddenException('Admin only');
+    return this.adminService.updateCaseManager(id, body);
   }
 
   @Patch('case-managers/:id/jurisdiction')

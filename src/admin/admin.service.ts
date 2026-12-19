@@ -19,6 +19,7 @@ import { Enquiry, EnquiryDocument } from './schemas/enquiry.schema';
 import { CreateLawyerDto } from './dto/create-lawyer.dto';
 import { CreateLawyerDocumentDto } from './dto/create-lawyer-document.dto';
 import { CreateCaseManagerDto } from './dto/create-case-manager.dto';
+import { UpdateCaseManagerDto } from './dto/update-case-manager.dto';
 import { CreateCompanyDto } from './dto/create-company.dto';
 import { CreateCompanyDocumentDto } from './dto/create-company-document.dto';
 import { S3Service } from '../common/s3.service';
@@ -983,6 +984,67 @@ export class AdminService implements OnModuleInit {
       role: userDoc.role,
       jurisdiction: userDoc.jurisdiction,
       primaryJurisdiction: userDoc.primaryJurisdiction,
+    };
+  }
+
+  /**
+   * An admin edits a case manager's account: name, login email, phone,
+   * jurisdiction, and (optionally) a new password. Only case manager accounts
+   * can be changed here, and the email must not belong to another account.
+   */
+  async updateCaseManager(userId: string, dto: UpdateCaseManagerDto) {
+    if (!Types.ObjectId.isValid(userId)) throw new BadRequestException('Invalid user id');
+    const target = await this.userModel.findById(userId).select('role').lean().exec();
+    if (!target) throw new NotFoundException('Case manager not found');
+    if ((target as any).role !== 'case_manager') {
+      throw new BadRequestException('This account is not a case manager.');
+    }
+
+    const set: Record<string, any> = {};
+    if (dto.firstName !== undefined) {
+      const firstName = dto.firstName.trim();
+      if (!firstName) throw new BadRequestException('First name cannot be empty');
+      set.firstName = firstName;
+    }
+    if (dto.lastName !== undefined) set.lastName = dto.lastName.trim() || null;
+    if (dto.phone !== undefined) set.phone = dto.phone.trim() || null;
+    if (dto.email !== undefined) {
+      const email = dto.email.trim().toLowerCase();
+      const taken = await this.userModel
+        .exists({ email, _id: { $ne: new Types.ObjectId(userId) } })
+        .exec();
+      if (taken) throw new BadRequestException(`Another account already uses ${email}.`);
+      set.email = email;
+      // Admin-managed: the new address counts as verified, like a new account.
+      set.emailVerified = true;
+    }
+    if (dto.jurisdiction !== undefined) {
+      const list = (Array.isArray(dto.jurisdiction) ? dto.jurisdiction : String(dto.jurisdiction).split(','))
+        .map((j) => String(j).trim())
+        .filter(Boolean);
+      if (!list.length) throw new BadRequestException('Choose at least one jurisdiction.');
+      set.jurisdiction = list.join(', ');
+      set.primaryJurisdiction = set.jurisdiction;
+    }
+    if (dto.password) set.passwordHash = await bcrypt.hash(dto.password, 10);
+    if (!Object.keys(set).length) throw new BadRequestException('Nothing to change.');
+
+    const updated: any = await this.userModel
+      .findOneAndUpdate({ _id: userId, role: 'case_manager' }, { $set: set }, { new: true, runValidators: true })
+      .lean()
+      .exec();
+    if (!updated) throw new NotFoundException('This account has just changed. Please try again.');
+    return {
+      _id: updated._id,
+      email: updated.email,
+      firstName: updated.firstName,
+      lastName: updated.lastName ?? null,
+      phone: updated.phone ?? null,
+      role: updated.role,
+      jurisdiction: updated.jurisdiction ?? null,
+      primaryJurisdiction: updated.primaryJurisdiction ?? null,
+      active: updated.active !== false,
+      passwordChanged: Boolean(dto.password),
     };
   }
 
