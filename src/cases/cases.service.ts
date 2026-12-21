@@ -2502,6 +2502,13 @@ async rejectCaseByUser(
         'Your pre-lawyer questionnaire has been locked',
       );
     }
+    // Each partner submits once. The slot only reopens when the case manager
+    // resets it (moving the case back to Paid clears `submitted`).
+    if (entry.submitted) {
+      throw new ForbiddenException(
+        'You have already submitted your pre-lawyer questionnaire',
+      );
+    }
 
     const now = new Date();
     entry.answers = answers ?? entry.answers ?? [];

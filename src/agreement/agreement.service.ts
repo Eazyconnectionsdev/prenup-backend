@@ -1133,9 +1133,6 @@ export class AgreementService {
     baseFileName: string,
   ): Promise<DocxAndPdfUpload> {
     const docxS3Key = `agreement/docx/${baseFileName}.docx`;
-    // The docx upload is the one step here that is allowed to fail the whole
-    // request (without the master file there is no version to record), so it
-    // is also the step most worth naming in the log.
     const docxUrl = await logFailure(
       `uploading the agreement docx to S3 (${docxS3Key})`,
       () => this.s3Service.putToBucket(buffer, docxS3Key, DOCX_MIME_TYPE),
@@ -1153,9 +1150,6 @@ export class AgreementService {
         PDF_MIME_TYPE,
       );
     } catch (error) {
-      // Deliberately swallowed: the docx is the master, a missing PDF only
-      // costs the preview. The stack matters though - a Chromium that cannot
-      // launch on the server looks identical to "no PDF" without it.
       pdfS3Key = null;
       pdfUrl = null;
       agreementLogger.error(
