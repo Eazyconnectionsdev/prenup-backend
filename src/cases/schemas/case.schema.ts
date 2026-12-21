@@ -76,6 +76,22 @@ export class OnboardingInfo {
 
   @Prop({ type: Boolean, default: false })
   residesInUK!: boolean;
+
+  // The planned ceremony date given at checkout (YYYY-MM-DD) and its timing
+  // check (ceremony-timing.ts). A payment for a case whose ceremony is close
+  // makes it High priority and emails the case managers (ceremony-priority.ts),
+  // so these must be stored: without them on the schema the save drops them.
+  @Prop({ type: String, default: null })
+  ceremonyDate?: string | null;
+
+  @Prop({ type: String, default: null })
+  ceremonyTimingStatus?: string | null;
+
+  @Prop({ type: Boolean, default: false })
+  ceremonyTimingAcknowledged?: boolean;
+
+  @Prop({ type: Date, default: null })
+  ceremonyTimingAcknowledgedAt?: Date | null;
 }
 
 export const OnboardingInfoSchema = SchemaFactory.createForClass(OnboardingInfo);

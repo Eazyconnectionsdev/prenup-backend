@@ -14,7 +14,7 @@ export class DeleteInviteeAccountDto {
   @MaxLength(500)
   reason?: string;
 
-  /** Email the partner a fresh invitation (a registration link). Defaults to true. */
+  /** Email the partner a fresh invitation (a registration link). Defaults to false: the owner invites again. */
   @IsOptional()
   @IsBoolean()
   resendInvite?: boolean;

@@ -306,7 +306,7 @@ export class CasesController {
   // REMOVE PARTNER
   // DELETE /cases/:id/partner
   //
-  // Case Manager / Admin (or the owner, early on) unlinks the partner so a
+  // An admin (or the owner, early on) unlinks the partner so a
   // partner can be invited again. The partner's account is kept.
   // ============================================================
 
@@ -318,6 +318,15 @@ export class CasesController {
     @Body() dto: RemovePartnerDto,
   ) {
     const user = this.ensureUser(req);
+
+    // Case managers only delete the partner's account (DELETE
+    // /cases/:id/invitee-account), which unlinks them as well; removing the
+    // link alone is left to the owner (early on) and admins.
+    if (user.role === 'case_manager') {
+      throw new ForbiddenException(
+        "Case managers delete the partner's account instead of only removing them from the case.",
+      );
+    }
 
     return this.casesService.removePartner(
       id,

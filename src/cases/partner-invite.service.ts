@@ -223,6 +223,15 @@ export class PartnerInviteService {
     );
   }
 
+  // Withdraw this case's open invitation, so the owner sees no pending invite
+  // and can invite a partner again.
+  async revokeForCase(caseId: Types.ObjectId | string) {
+    await this.inviteModel.updateMany(
+      { caseId: new Types.ObjectId(String(caseId)), status: { $in: ACTIVE } },
+      { $set: { status: PartnerInviteStatus.REVOKED, revokedAt: new Date() } },
+    );
+  }
+
   async markAccepted(
     caseId: string,
     user: {

@@ -3311,6 +3311,26 @@ async rejectCaseByUser(
       exceptCaseId: c._id,
     });
 
+    // 4b. This case's own invitation goes too, so the owner's dashboard and
+    //     profile no longer show a partner or a pending invite to the deleted
+    //     account. (A partner who had joined was cleared by removePartner; one
+    //     who had not still had the case's invite fields set.)
+    await this.partnerInvites.revokeForCase(c._id);
+    await this.caseModel.updateOne(
+      { _id: c._id },
+      {
+        $set: {
+          invitedUser: null,
+          invitedEmail: null,
+          partnerInvited: false,
+          inviteToken: null,
+          inviteTokenExpires: null,
+          partnerInviteDetails: {},
+        },
+      },
+    );
+    await this.userModel.updateOne({ _id: c.owner }, { $set: { invitedUser: null } });
+
     await this.audit(c._id, actor.id, 'PARTNER_ACCOUNT_DELETED', reason, {
       oldValue: { partnerId: user._id, partnerEmail: originalEmail, wasLinked: joined },
     });
@@ -3319,7 +3339,8 @@ async rejectCaseByUser(
     //    no longer has an account it is a registration link.
     let inviteSent = false;
     let inviteError: string | undefined;
-    if (dto.resendInvite !== false && invitee?.email) {
+    //    Only when asked for: by default the owner invites again themselves.
+    if (dto.resendInvite === true && invitee?.email) {
       try {
         await this.invite(caseId, String(c.owner), {
           firstName: invitee.firstName ?? '',
