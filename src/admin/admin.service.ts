@@ -56,7 +56,7 @@ const LAWYER_PHOTO_TYPES: Record<string, string> = {
 };
 
 const COMPANY_REQUIRED_FIELDS = [
-  'name', 'companyType', 'status', 'email', 'phone',
+  'name', 'companyType', 'status', 'vatStatus', 'email', 'phone',
   'addressLine1', 'city', 'postcode', 'country',
 ] as const;
 
@@ -479,6 +479,12 @@ export class AdminService implements OnModuleInit {
       else unset[key] = '';
     }
 
+    // A VAT number belongs only to a VAT-registered firm.
+    if (set.vatStatus !== 'registered') {
+      delete set.vatNumber;
+      unset.vatNumber = '';
+    }
+
     set.address = [set.addressLine1, set.addressLine2, set.city, set.county, set.postcode, set.country]
       .filter(Boolean)
       .join(', ');
@@ -711,6 +717,47 @@ export class AdminService implements OnModuleInit {
     put('mobilePhone', dto.mobilePhone);
     put('internalNotes', dto.internalNotes);
 
+    // Public profile & professional experience
+    put('biography', dto.biography);
+    put('profileLink', dto.profileLink);
+    put('languages', dto.languages);
+    const num = (key: string, value: number | null | undefined) => {
+      if (typeof value === 'number' && Number.isFinite(value)) set[key] = value;
+      else unset[key] = '';
+    };
+    num('totalExperienceYears', dto.totalExperienceYears);
+    num('familyLawExperienceYears', dto.familyLawExperienceYears);
+    num('prenupExperienceYears', dto.prenupExperienceYears);
+    const list = (key: string, values: string[] | undefined) => {
+      const kept = [...new Set((values ?? []).map((v) => v.trim()).filter(Boolean))];
+      if (kept.length) set[key] = kept;
+      else unset[key] = '';
+    };
+    list('specialisations', dto.specialisations);
+    list('consultationMethods', dto.consultationMethods);
+
+    // Fees & pricing. The override and the consultation fee are kept only
+    // while the choice they belong to is made.
+    set.hourlyFee = dto.hourlyFee;
+    set.feeBasis = dto.feeBasis;
+    set.feeIncludesVat = Boolean(dto.feeIncludesVat);
+    set.vatTreatment = dto.vatTreatment;
+    put('vatOverride', dto.vatTreatment === 'override' ? dto.vatOverride : undefined);
+    put('initialConsultation', dto.initialConsultation);
+    num('initialConsultationFee', dto.initialConsultation === 'paid' ? dto.initialConsultationFee : undefined);
+    num('consultationDurationMinutes', dto.initialConsultation === 'not_offered' ? undefined : dto.consultationDurationMinutes);
+    put('additionalFeeInfo', dto.additionalFeeInfo);
+
+    // Client contact details
+    put('clientContactFirstName', dto.clientContactFirstName);
+    put('clientContactLastName', dto.clientContactLastName);
+    put('clientContactJobTitle', dto.clientContactJobTitle);
+    set.clientContactEmail = dto.clientContactEmail.trim().toLowerCase();
+    put('clientContactPhone', dto.clientContactPhone);
+    put('clientContactPreferredMethod', dto.clientContactPreferredMethod);
+    put('clientContactAvailability', dto.clientContactAvailability);
+    put('clientContactInstructions', dto.clientContactInstructions);
+
     // Active / Inactive maps onto the existing availability status. An archived
     // lawyer stays archived unless the admin sets them Active again.
     if (dto.lawyerStatus === 'active') set.status = 'available';
@@ -901,13 +948,12 @@ export class AdminService implements OnModuleInit {
     return { photoKey };
   }
 
+  /** Every lawyer needs a photo: clients see it when choosing. A new one can replace it. */
   async removeLawyerPhoto(id: string) {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid lawyer id');
     const current: any = await this.lawyerModel.findById(id, 'photoKey').lean().exec();
     if (!current) throw new NotFoundException('Lawyer not found');
-    await this.lawyerModel.updateOne({ _id: id }, { $unset: { photoKey: '', photoMimeType: '' } }).exec();
-    if (current.photoKey) await this.s3Service.deleteFromBucket(current.photoKey).catch(() => undefined);
-    return { success: true };
+    throw new BadRequestException('A profile photo is required. Upload a new photo to replace this one.');
   }
 
   async getLawyerPhoto(id: string) {

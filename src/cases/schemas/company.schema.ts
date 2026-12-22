@@ -15,6 +15,12 @@ export const COMPANY_TYPES = [
 
 export const COMPANY_STATUSES = ['active', 'inactive'] as const;
 
+/**
+ * Whether the firm charges VAT. "Not VAT registered" is not "VAT exempt": it
+ * only means the firm adds no VAT. "Pending verification" means not confirmed.
+ */
+export const COMPANY_VAT_STATUSES = ['registered', 'not_registered', 'pending'] as const;
+
 export const COMPANY_FILE_CATEGORIES = [
   'Regulatory certificate',
   'Professional indemnity insurance',
@@ -46,6 +52,10 @@ export class Company {
   @Prop()
   regulatoryNumber?: string;
 
+  @Prop({ type: String, enum: COMPANY_VAT_STATUSES })
+  vatStatus?: string;
+
+  /** Kept only while vatStatus is "registered". */
   @Prop()
   vatNumber?: string;
 

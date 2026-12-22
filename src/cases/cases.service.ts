@@ -1287,11 +1287,11 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
         // through too -- a bare populate leaves `company` as an id.
         {
           path: 'preQuestionnaireUser1.selectedLawyer',
-          populate: { path: 'company', select: 'name' },
+          populate: { path: 'company', select: 'name vatStatus' },
         },
         {
           path: 'preQuestionnaireUser2.selectedLawyer',
-          populate: { path: 'company', select: 'name' },
+          populate: { path: 'company', select: 'name vatStatus' },
         },
       ]);
     }
@@ -2770,7 +2770,7 @@ async rejectCaseByUser(
     try {
       const chosen = await this.lawyerModel
         .findById(lawyerId)
-        .populate('company', 'name')
+        .populate('company', 'name vatStatus')
         .lean()
         .exec();
       const side = slot === 'preQuestionnaireUser1' ? 'P1' : 'P2';

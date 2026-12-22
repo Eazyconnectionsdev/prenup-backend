@@ -11,10 +11,13 @@ import {
   Post,
   Query,
   Req,
+  Res,
+  StreamableFile,
   UseGuards,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
+import type { Response } from 'express';
 
 import { JwtAuthGuard } from '../common/jwt-auth.guard';
 
@@ -872,6 +875,37 @@ export class CasesController {
       total: lawyers.length,
       lawyers,
     };
+  }
+
+  // GET /cases/:id/lawyers/:lawyerId/photo
+  // The photo on a solicitor's card, for the same people who see the list.
+  @UseGuards(JwtAuthGuard)
+  @Get(':id/lawyers/:lawyerId/photo')
+  async getLawyerPhotoForCase(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Param('lawyerId') lawyerId: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const user = this.ensureUser(req);
+    const c = await this.casesService.findById(id);
+    if (!c) throw new NotFoundException('Case not found');
+
+    const userIdStr = (user.id ?? user._id)?.toString();
+    if (
+      !this.isPrivilegedRole(user.role) &&
+      c.owner?.toString() !== userIdStr &&
+      c.invitedUser?.toString() !== userIdStr
+    ) {
+      throw new ForbiddenException('Forbidden');
+    }
+
+    const photo = await this.lawyersService.getPhoto(lawyerId);
+    res.set({
+      'Content-Type': photo.mimeType,
+      'Cache-Control': 'private, max-age=3600',
+    });
+    return new StreamableFile(photo.buffer);
   }
 
   // ============================================================

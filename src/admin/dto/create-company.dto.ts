@@ -6,9 +6,10 @@ import {
   IsString,
   Matches,
   MaxLength,
+  ValidateIf,
 } from 'class-validator';
 import { IsValidPhone } from '../../common/is-valid-phone.decorator';
-import { COMPANY_STATUSES, COMPANY_TYPES } from '../schemas/company.schema';
+import { COMPANY_STATUSES, COMPANY_TYPES, COMPANY_VAT_STATUSES } from '../schemas/company.schema';
 
 /** A required string: present, not just whitespace, and not absurdly long. */
 export function RequiredText(max = 200) {
@@ -43,9 +44,14 @@ export class CreateCompanyDto {
   @MaxLength(50)
   regulatoryNumber?: string;
 
-  @IsOptional()
-  @IsString()
-  @MaxLength(50)
+  @IsIn(COMPANY_VAT_STATUSES as readonly string[], {
+    message: 'VAT registration status must be VAT registered, Not VAT registered or Pending verification',
+  })
+  vatStatus: string;
+
+  /** Required for a VAT-registered firm; ignored otherwise. */
+  @ValidateIf((o) => o.vatStatus === 'registered')
+  @RequiredText(50)
   vatNumber?: string;
 
   @IsOptional()

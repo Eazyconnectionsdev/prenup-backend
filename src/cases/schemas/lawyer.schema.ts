@@ -28,6 +28,15 @@ export const LAWYER_FILE_CATEGORIES = [
 
 export const INVITATION_STATUSES = ['not_sent', 'sent'] as const;
 
+// ── Public profile, fees and client contact (admin form sections D–F) ──────
+export const CONSULTATION_METHODS = ['Video', 'Telephone', 'In-person'] as const;
+export const FEE_BASES = ['per_hour', 'fixed'] as const;
+/** Follow the firm's VAT registration, or an admin-authorised override. */
+export const VAT_TREATMENTS = ['inherit', 'override'] as const;
+export const VAT_OVERRIDES = ['vat_charged', 'no_vat'] as const;
+export const INITIAL_CONSULTATIONS = ['paid', 'free', 'not_offered'] as const;
+export const PREFERRED_CONTACT_METHODS = ['Email', 'Telephone'] as const;
+
 @Schema({ timestamps: true })
 export class Lawyer {
   /**
@@ -132,6 +141,85 @@ export class Lawyer {
   @Prop()
   avatarUrl?: string;
 
+  // ── Public profile & professional experience ─────────────────────────────
+  @Prop({ trim: true })
+  biography?: string;
+
+  @Prop({ type: Number, min: 0 })
+  totalExperienceYears?: number;
+
+  @Prop({ type: Number, min: 0 })
+  familyLawExperienceYears?: number;
+
+  @Prop({ type: Number, min: 0 })
+  prenupExperienceYears?: number;
+
+  @Prop({ type: [String], default: undefined })
+  specialisations?: string[];
+
+  @Prop({ trim: true })
+  languages?: string;
+
+  @Prop({ type: [String], enum: CONSULTATION_METHODS, default: undefined })
+  consultationMethods?: string[];
+
+  // ── Fees & pricing ────────────────────────────────────────────────────────
+  /** The advice fee in pounds, as entered (see feeIncludesVat). */
+  @Prop({ type: Number, min: 0 })
+  hourlyFee?: number;
+
+  @Prop({ type: String, enum: FEE_BASES })
+  feeBasis?: string;
+
+  /** Whether hourlyFee already includes VAT. Only meaningful when VAT is charged. */
+  @Prop({ type: Boolean })
+  feeIncludesVat?: boolean;
+
+  @Prop({ type: String, enum: VAT_TREATMENTS })
+  vatTreatment?: string;
+
+  /** Set only with vatTreatment "override". */
+  @Prop({ type: String, enum: VAT_OVERRIDES })
+  vatOverride?: string;
+
+  @Prop({ type: String, enum: INITIAL_CONSULTATIONS })
+  initialConsultation?: string;
+
+  /** Set only with initialConsultation "paid". */
+  @Prop({ type: Number, min: 0 })
+  initialConsultationFee?: number;
+
+  @Prop({ type: Number, min: 0 })
+  consultationDurationMinutes?: number;
+
+  @Prop({ trim: true })
+  additionalFeeInfo?: string;
+
+  // ── Client contact details (given to the partner who chooses this lawyer) ─
+  @Prop({ trim: true })
+  clientContactFirstName?: string;
+
+  @Prop({ trim: true })
+  clientContactLastName?: string;
+
+  @Prop({ trim: true })
+  clientContactJobTitle?: string;
+
+  @Prop({ trim: true })
+  clientContactEmail?: string;
+
+  @Prop({ trim: true })
+  clientContactPhone?: string;
+
+  @Prop({ type: String, enum: PREFERRED_CONTACT_METHODS })
+  clientContactPreferredMethod?: string;
+
+  @Prop({ trim: true })
+  clientContactAvailability?: string;
+
+  @Prop({ trim: true })
+  clientContactInstructions?: string;
+
   // ── D. Contact details ─────────────────────────────────────────────────────
   /** Work email, also the portal login. Mirrored to directEmail. */
   @Prop({ trim: true })
@@ -225,9 +313,7 @@ export class Lawyer {
   })
   website?: string;
 
-  /**
-   * Lawyer profile link.
-   */
+  /** Public profile page or website link, shown on the lawyer's profile. */
   @Prop({
     trim: true,
   })

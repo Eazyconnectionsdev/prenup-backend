@@ -12,6 +12,7 @@ import { AuditAction, AuditModule } from '../../common/audit-log/enum/audit-acti
 import { LawyerSide, assignedLawyerFilter } from '../case-access.util';
 import { sideFor, toAssignmentRow } from './lawyer-assignment';
 import mongoose from 'mongoose';
+import { S3Service } from '../../common/s3.service';
 
 
 import {
@@ -186,7 +187,28 @@ export class LawyerService {
     private readonly changeSetModel:
       Model<CaseChangeSet>,
 
+    private readonly s3Service: S3Service,
+
   ) { }
+
+  /** A lawyer's profile photo, for clients choosing a solicitor. */
+  async getPhoto(lawyerId: string) {
+    if (!Types.ObjectId.isValid(lawyerId)) {
+      throw new BadRequestException('Invalid lawyer ID');
+    }
+    const lawyer: any = await this.lawyerModel
+      .findById(lawyerId, 'photoKey photoMimeType status')
+      .lean()
+      .exec();
+    if (!lawyer?.photoKey || lawyer.status === 'archived') {
+      throw new NotFoundException('No photo');
+    }
+    const buffer = await this.s3Service.getFromBucket(lawyer.photoKey);
+    return {
+      buffer,
+      mimeType: (lawyer.photoMimeType as string) || 'application/octet-stream',
+    };
+  }
 
   // =====================================================
   // CASE AUDIT TRAIL
@@ -950,7 +972,7 @@ export class LawyerService {
       .find()
       .populate(
         'company',
-        'name',
+        'name vatStatus',
       )
       .populate(
         'user',

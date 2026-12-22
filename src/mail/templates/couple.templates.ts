@@ -364,6 +364,33 @@ export function buildPreLawyerQuestionnaireCompletedEmail(p: {
 // ---------------------------------------------------------------------------
 // Lawyer selected: the partner who chose, and the other partner
 // ---------------------------------------------------------------------------
+/** Who at the firm a client should contact, as the admin entered it. */
+export interface LawyerClientContact {
+  name?: string | null;
+  jobTitle?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  preferredMethod?: string | null;
+  availability?: string | null;
+  instructions?: string | null;
+  /** The advice fee as clients read it, VAT included or not. */
+  fee?: string | null;
+}
+
+function clientContactRows(c?: LawyerClientContact | null): [string, string][] {
+  if (!c) return [];
+  const rows: [string, string | null | undefined][] = [
+    ['Contact person', [c.name, c.jobTitle].filter(Boolean).join(', ')],
+    ['Email', c.email],
+    ['Telephone', c.phone],
+    ['Preferred contact', c.preferredMethod],
+    ['Availability', c.availability],
+    ['Instructions', c.instructions],
+    ['Legal advice fee', c.fee],
+  ];
+  return rows.filter((r): r is [string, string] => Boolean(r[1]?.trim()));
+}
+
 export function buildLawyerSelectedByYouEmail(p: {
   firstName?: string | null;
   caseId: string;
@@ -372,15 +399,31 @@ export function buildLawyerSelectedByYouEmail(p: {
   questionnaireDone: boolean;
   questionnaireUrl: string;
   dashboardUrl: string;
+  contact?: LawyerClientContact | null;
 }) {
   const lawyer = `${p.lawyerName}${p.firmName ? ` (${p.firmName})` : ''}`;
+  const contactRows = clientContactRows(p.contact);
+  const contactText = contactRows.length
+    ? `\n\nHow to contact ${p.lawyerName}'s office:\n` + contactRows.map(([k, v]) => `${k}: ${v}`).join('\n')
+    : '';
+  const contactHtml = contactRows.length
+    ? '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;font-size:14px;line-height:1.5">' +
+      contactRows
+        .map(
+          ([k, v]) =>
+            `<tr><td style="padding:4px 12px 4px 0;color:#64748b;white-space:nowrap;vertical-align:top">${esc(k)}</td>` +
+            `<td style="padding:4px 0;color:#0f172a;font-weight:600">${k === 'Email' ? `<a href="mailto:${esc(v)}">${esc(v)}</a>` : esc(v).replace(/\r?\n/g, '<br/>')}</td></tr>`,
+        )
+        .join('') +
+      '</table>'
+    : '';
   const subject = `You Have Selected Your Independent Lawyer – Case ${p.caseId}`;
   const next = p.questionnaireDone
     ? 'Once both of you have completed your pre-lawyer questionnaires and selected your lawyers, your lawyer will review your agreement and contact you to provide independent legal advice.'
     : 'Please also complete your pre-lawyer questionnaire. Once both of you have completed it and selected your lawyers, your lawyer will review your agreement and contact you.';
   const text =
     `${hello(p.firstName)}\n\n` +
-    `You have selected ${lawyer} as your independent lawyer for Case ${p.caseId}. We have let them know and shared your case details with them.\n\n${next}\n\n` +
+    `You have selected ${lawyer} as your independent lawyer for Case ${p.caseId}. We have let them know and shared your case details with them.${contactText}\n\n${next}\n\n` +
     (p.questionnaireDone ? `Go to your dashboard: ${p.dashboardUrl}` : `Complete your pre-lawyer questionnaire: ${p.questionnaireUrl}`) +
     `\n\n${SIGN_OFF_TEXT}`;
   const html = buildLetsPrenupEmailHtml({
@@ -389,7 +432,10 @@ export function buildLawyerSelectedByYouEmail(p: {
     icon: '⚖️',
     body: `${helloHtml(p.firstName)}<br/><br/>
            You have selected <strong>${esc(lawyer)}</strong> as your independent lawyer for <strong>Case ${esc(p.caseId)}</strong>. We have let them know and shared your case details with them.`,
-    highlightBox: { title: 'What happens next?', content: esc(next), type: 'info' },
+    highlightBox: contactHtml
+      ? { title: `How to contact ${esc(p.lawyerName)}&#39;s office`, content: contactHtml, type: 'success' }
+      : undefined,
+    highlightBoxes: [{ title: 'What happens next?', content: esc(next), type: 'info' }],
     ctaLabel: p.questionnaireDone ? 'Go To Your Dashboard' : 'Complete Pre-Lawyer Questionnaire',
     ctaUrl: p.questionnaireDone ? p.dashboardUrl : p.questionnaireUrl,
     footerNote: SIGN_OFF_HTML,

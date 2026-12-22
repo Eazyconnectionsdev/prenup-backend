@@ -10,6 +10,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { getDisplayCaseId } from '../utils/case-number.util';
+import { describeLawyerFee } from '../cases/lawyer-fees';
 import { WORKFLOW_STATUS_LABELS } from '../tracking/labels';
 import { buildLetsPrenupEmailHtml, EmailLayoutOptions } from './templates/email-builder';
 import {
@@ -105,8 +106,15 @@ export class MailService implements OnModuleInit {
     const from = (this.config.get<string>('EMAIL_USER') || this.config.get<string>('MAIL_FROM') || this.config.get<string>('FROM_EMAIL') || '').trim();
     this.fromAddress = from || null;
 
-    if (!accessKey || !secretKey || !region) {
-      this.logger.warn('AWS SES not configured; using jsonTransport for development.');
+    // MAIL_TRANSPORT=json keeps every email local (logged, never sent), so a
+    // developer can use the real S3 keys without emailing anyone.
+    const forceJson = (this.config.get<string>('MAIL_TRANSPORT') || '').trim().toLowerCase() === 'json';
+    if (forceJson || !accessKey || !secretKey || !region) {
+      this.logger.warn(
+        forceJson
+          ? 'MAIL_TRANSPORT=json: emails are not sent.'
+          : 'AWS SES not configured; using jsonTransport for development.',
+      );
       this.transporter = nodemailer.createTransport({ jsonTransport: true } as any);
       return;
     }
@@ -510,7 +518,8 @@ export class MailService implements OnModuleInit {
     caseDoc: any,
     p: {
       side: 'P1' | 'P2';
-      lawyer: { name?: string; firstName?: string; workEmail?: string; directEmail?: string; publicEmail?: string; company?: any };
+      // The whole lawyer record: the chooser's email carries the client contact details and fee.
+      lawyer: { name?: string; firstName?: string; workEmail?: string; directEmail?: string; publicEmail?: string; company?: any; [key: string]: any };
       questionnaireDone: boolean;
       otherHasChosen: boolean;
       service?: string | null;
@@ -564,11 +573,23 @@ export class MailService implements OnModuleInit {
       this.logger.warn(`Case ${caseId}: the chosen lawyer has no email address, so they were not told`);
     }
     if (chooser?.email) {
+      const l: any = p.lawyer ?? {};
+      const contactName = [l.clientContactFirstName, l.clientContactLastName].filter(Boolean).join(' ');
       const mail = buildLawyerSelectedByYouEmail({
         firstName: chooser.firstName,
         caseId,
         lawyerName,
         firmName,
+        contact: {
+          name: contactName || null,
+          jobTitle: l.clientContactJobTitle,
+          email: l.clientContactEmail,
+          phone: l.clientContactPhone,
+          preferredMethod: l.clientContactPreferredMethod,
+          availability: l.clientContactAvailability,
+          instructions: l.clientContactInstructions,
+          fee: describeLawyerFee(l),
+        },
         questionnaireDone: p.questionnaireDone,
         questionnaireUrl: this.appUrl(CLIENT_PATHS.preLawyerQuestionnaire),
         dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
