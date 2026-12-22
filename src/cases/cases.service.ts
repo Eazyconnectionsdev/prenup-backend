@@ -90,6 +90,12 @@ const LEGACY_AUDIT_ACTIONS: Record<string, AuditAction> = {
   CASE_RETURNED_TO_DRAFT: AuditAction.DRAFT_RETURNED,
 };
 
+const OWN_INVITATION_MESSAGE =
+  "You can't accept your own invitation. This invitation is for your partner: sign out and let them open the link and create their own account.";
+
+/** A populated or bare reference as an id string. */
+const idString = (ref: any) => String(ref?._id ?? ref ?? '');
+
 @Injectable()
 export class CasesService {
   private DUMMY_AGREEMENT_DRIVE_LINK = 'https://drive.google.com/file/d/FAKE_GOOGLE_DRIVE_ID/view';
@@ -673,6 +679,10 @@ export class CasesService {
     const invite = await this.partnerInvites.findAcceptable(caseId, user, token);
     const c = await this.caseModel.findById(caseId).populate('owner', 'firstName lastName');
     if (!c) throw new BadRequestException('Invalid invite link');
+    // Opening your partner's invitation while signed in as yourself.
+    if (idString(c.owner) === String(userId)) {
+      throw new BadRequestException(OWN_INVITATION_MESSAGE);
+    }
 
     const own = await this.ownOpenCases(user, c._id);
     const assessed = own.map((oc) => ({
@@ -728,8 +738,10 @@ export class CasesService {
     const c = await this.caseModel.findById(caseId);
     if (!c) throw new BadRequestException('Invalid invite link');
 
-    if (c.owner.toString() === userId) {
-      throw new BadRequestException("You can't accept your own invitation");
+    // req.user.id is an ObjectId, so compare as strings: a strict compare with
+    // it never matched, and an owner could join their own case as Partner 2.
+    if (idString(c.owner) === String(userId)) {
+      throw new BadRequestException(OWN_INVITATION_MESSAGE);
     }
     if (c.invitedUser) {
       throw new BadRequestException('This case already has a partner');
