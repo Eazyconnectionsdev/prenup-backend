@@ -52,7 +52,7 @@ import { PartnerInviteService } from './partner-invite.service';
 import { AgreementService } from '../agreement/agreement.service';
 import { generateCaseNumber } from '../utils/case-number.util';
 import { canViewCase, caseLawyerIds, isStaffRole } from './case-access.util';
-import { SAME_FIRM_FOR_COUPLE, assertDifferentFirm } from './lawyer-firm';
+import { LAWYER_CHOICE_FINAL, SAME_FIRM_FOR_COUPLE, assertDifferentFirm } from './lawyer-firm';
 import { assertCmMayAct, assertNotAnotherCasesManager } from './case-manager/cm-action.guard';
 import {
   assertNoOtherPaidCase,
@@ -2667,15 +2667,26 @@ async rejectCaseByUser(
     return Boolean(p1 && p2);
   }
 
+  /**
+   * A partner chooses their solicitor and, in the same step, introduces
+   * themselves: the note goes to the lawyer inside the "you have been
+   * selected" email. The choice is final for the partner; only the case
+   * manager can change it afterwards (CaseManagerService.reassignLawyer).
+   *
+   * `messageSent` in the result is null without a note, otherwise whether the
+   * email carrying it reached the mail service.
+   */
   async selectLawyerForCase(
     caseId: string,
     actorId: string,
     lawyerId: string,
-  ): Promise<CaseDocument> {
+    message?: string | null,
+  ): Promise<any> {
     if (!Types.ObjectId.isValid(caseId))
       throw new BadRequestException('Invalid case id');
     if (!lawyerId || !Types.ObjectId.isValid(lawyerId))
       throw new BadRequestException('Invalid lawyer id');
+    const note = typeof message === 'string' ? message.trim().slice(0, 2000) : '';
 
     const c = await this.caseModel.findById(caseId).exec();
     if (!c) throw new NotFoundException('Case not found');
@@ -2687,6 +2698,14 @@ async rejectCaseByUser(
       slot === 'preQuestionnaireUser1'
         ? 'preQuestionnaireUser2'
         : 'preQuestionnaireUser1';
+
+    // One solicitor per partner, and the partner cannot switch: a second,
+    // different choice is refused. The same one again changes nothing.
+    const mine = caseLawyerIds(c as any)[slot === 'preQuestionnaireUser1' ? 'p1' : 'p2'];
+    if (mine === lawyerId) {
+      return { ...this.plainCase((await this.findById(caseId, true)) ?? c), messageSent: null };
+    }
+    if (mine) throw new ForbiddenException(LAWYER_CHOICE_FINAL);
 
     const lawyer = await this.lawyerModel.findById(lawyerId).lean().exec();
     if (!lawyer) throw new NotFoundException('Lawyer not found');
@@ -2718,12 +2737,22 @@ async rejectCaseByUser(
       throw new ForbiddenException('Your solicitor choice has been locked');
     }
 
-    const previousLawyer = entry.selectedLawyer
-      ? entry.selectedLawyer.toString()
-      : null;
+    // Claimed in one atomic update, so two tabs or a double click cannot each
+    // record a different solicitor: only the first finds the slot still empty.
+    const selectedAt = new Date();
+    const claimed = await this.caseModel.updateOne(
+      { _id: c._id, [`${slot}.selectedLawyer`]: null },
+      {
+        $set: {
+          [`${slot}.selectedLawyer`]: new Types.ObjectId(lawyerId),
+          [`${slot}.selectedAt`]: selectedAt,
+        },
+      },
+    );
+    if (!claimed.modifiedCount) throw new ForbiddenException(LAWYER_CHOICE_FINAL);
 
     entry.selectedLawyer = new Types.ObjectId(lawyerId);
-    entry.selectedAt = new Date();
+    entry.selectedAt = selectedAt;
     c.markModified(slot);
 
     // Last piece of the pre-lawyer stage: both questionnaires were already in.
@@ -2735,31 +2764,30 @@ async rejectCaseByUser(
 
     await c.save();
 
-    // A new choice: the lawyer gets the case notes, the partner who chose a
-    // confirmation, and the other partner a short note. Choosing the same
-    // lawyer again sends nothing.
-    if (previousLawyer !== lawyerId) {
-      try {
-        const chosen = await this.lawyerModel
-          .findById(lawyerId)
-          .populate('company', 'name')
-          .lean()
-          .exec();
-        const side = slot === 'preQuestionnaireUser1' ? 'P1' : 'P2';
-        const ids = caseLawyerIds(c);
-        await this.mailService.sendLawyerSelected(c, {
-          side,
-          lawyer: (chosen ?? lawyer) as any,
-          questionnaireDone: !!entry.submitted,
-          otherHasChosen: Boolean(side === 'P1' ? ids.p2 : ids.p1),
-          service: priceFor(c.agreementType)?.name ?? null,
-        });
-      } catch (err) {
-        console.error(
-          `Failed to send the lawyer selected emails for case ${c.caseNumber ?? c._id}`,
-          err,
-        );
-      }
+    // The lawyer gets the case notes with the partner's introduction, the
+    // partner who chose a confirmation, and the other partner a short note.
+    let lawyerNotified = false;
+    try {
+      const chosen = await this.lawyerModel
+        .findById(lawyerId)
+        .populate('company', 'name')
+        .lean()
+        .exec();
+      const side = slot === 'preQuestionnaireUser1' ? 'P1' : 'P2';
+      const ids = caseLawyerIds(c);
+      lawyerNotified = await this.mailService.sendLawyerSelected(c, {
+        side,
+        lawyer: (chosen ?? lawyer) as any,
+        questionnaireDone: !!entry.submitted,
+        otherHasChosen: Boolean(side === 'P1' ? ids.p2 : ids.p1),
+        service: priceFor(c.agreementType)?.name ?? null,
+        message: note || null,
+      });
+    } catch (err) {
+      console.error(
+        `Failed to send the lawyer selected emails for case ${c.caseNumber ?? c._id}`,
+        err,
+      );
     }
 
     // Same notice the questionnaire submit sends when it completes the stage.
@@ -2776,13 +2804,21 @@ async rejectCaseByUser(
       entityType: 'Lawyer',
       entityId: lawyerId,
       userRole: slot === 'preQuestionnaireUser1' ? 'PRIMARY' : 'SECONDARY',
-      notes: `Chose ${(lawyer as any).name ?? 'a solicitor'}`,
+      notes: `Chose ${(lawyer as any).name ?? 'a solicitor'}${note ? ' and sent them an introduction' : ''}`,
       changedFields: {
-        selectedLawyer: { old: previousLawyer, new: lawyerId },
+        selectedLawyer: { old: null, new: lawyerId },
       },
     });
 
-    return (await this.findById(caseId, true)) ?? c;
+    return {
+      ...this.plainCase((await this.findById(caseId, true)) ?? c),
+      messageSent: note ? lawyerNotified : null,
+    };
+  }
+
+  /** A case document as a plain object, so fields can be added to a response. */
+  private plainCase(doc: any): Record<string, any> {
+    return typeof doc?.toObject === 'function' ? doc.toObject() : { ...(doc ?? {}) };
   }
 
   /**

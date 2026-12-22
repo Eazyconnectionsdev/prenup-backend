@@ -31,6 +31,7 @@ import { CompleteOnboardingDto } from './dto/complete-onboarding.dto';
 import { assertCmMayAct, assertNotAnotherCasesManager } from './case-manager/cm-action.guard';
 import { PayCaseDto } from './dto/pay-case.dto';
 import { LawyerMessageDto } from './dto/lawyer-message.dto';
+import { SelectLawyerDto } from './dto/select-lawyer.dto';
 import { MatrimonialAgreementDto } from './dto/matrimonial-agreement.dto';
 
 // IMPORTANT:
@@ -500,6 +501,9 @@ export class CasesController {
   // ============================================================
   // LAWYER SELECTION (per party)
   // POST /cases/:id/select-lawyer
+  //
+  // One step: choose the solicitor and introduce yourself. The choice is final;
+  // only the case manager can change it (reassign-lawyer).
   // ============================================================
 
   @UseGuards(JwtAuthGuard)
@@ -507,7 +511,7 @@ export class CasesController {
   async selectLawyer(
     @Req() req: any,
     @Param('id') id: string,
-    @Body() body: { lawyerId?: string },
+    @Body() body: SelectLawyerDto,
   ) {
     const user = this.ensureUser(req);
 
@@ -515,6 +519,7 @@ export class CasesController {
       id,
       (user.id ?? user._id)?.toString(),
       body?.lawyerId ?? '',
+      body?.message,
     );
   }
 

@@ -515,9 +515,11 @@ export class MailService implements OnModuleInit {
       otherHasChosen: boolean;
       service?: string | null;
       stage?: string | null;
+      /** The partner's introduction, written when they chose the lawyer. */
+      message?: string | null;
     },
-  ) {
-    if (!caseDoc) return;
+  ): Promise<boolean> {
+    if (!caseDoc) return false;
     const caseId = getDisplayCaseId(caseDoc);
     const id = String(caseDoc?._id ?? caseDoc?.id ?? '');
     const { p1, p2 } = await this.coupleOf(caseDoc);
@@ -528,6 +530,8 @@ export class MailService implements OnModuleInit {
     const lawyerEmail = this.lawyerEmailOf(p.lawyer);
 
     const sends: Promise<unknown>[] = [];
+    // Whether the lawyer's email (and so the partner's introduction) went out.
+    let lawyerSend: Promise<boolean> = Promise.resolve(false);
     if (lawyerEmail) {
       const wedding = caseDoc?.partnerInviteDetails?.targetWeddingDate;
       const notes: LawyerSelectedNotes = {
@@ -545,8 +549,17 @@ export class MailService implements OnModuleInit {
         caseId,
         caseUrl: `${this.frontendUrl()}/lawyer/assigned-cases/case/${id}`,
         notes,
+        message: p.message,
       });
-      sends.push(this.sendRaw({ to: lawyerEmail, ...mail }).catch(() => null));
+      // With an introduction, the lawyer's reply goes straight to the client.
+      const replyTo = p.message && chooser?.email ? chooser.email : undefined;
+      lawyerSend = this.sendRaw({ to: lawyerEmail, ...mail, replyTo })
+        .then(() => true)
+        .catch((err) => {
+          this.logger.error(`Case ${caseId}: the lawyer selected email failed: ${err?.message ?? err}`);
+          return false;
+        });
+      sends.push(lawyerSend);
     } else {
       this.logger.warn(`Case ${caseId}: the chosen lawyer has no email address, so they were not told`);
     }
@@ -574,6 +587,7 @@ export class MailService implements OnModuleInit {
       sends.push(this.sendRaw({ to: other.email, ...mail }).catch(() => null));
     }
     await Promise.all(sends);
+    return lawyerSend;
   }
 
   /** Where emails to a lawyer go: their work address first. */

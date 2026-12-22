@@ -31,5 +31,9 @@ export async function assertDifferentFirm(
 export const SAME_FIRM_FOR_COUPLE =
   "Your partner's solicitor is at this firm. Each of you must instruct a solicitor from a different firm, so that your legal advice is independent.";
 
+/** A partner chooses one solicitor, once; the case manager can change it. */
+export const LAWYER_CHOICE_FINAL =
+  'You have already chosen your solicitor, and that choice is final. If you need a different solicitor, please contact your case manager.';
+
 export const SAME_FIRM_FOR_STAFF =
   "This lawyer is at the same firm as the other partner's lawyer. Each partner needs a lawyer from a different firm.";

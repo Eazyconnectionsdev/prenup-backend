@@ -448,8 +448,11 @@ export function buildLawyerSelectedNotificationEmail(p: {
   caseId: string;
   caseUrl: string;
   notes: LawyerSelectedNotes;
+  /** The client's introduction, written when they chose this lawyer. */
+  message?: string | null;
 }) {
   const n = p.notes;
+  const intro = p.message?.trim() || '';
   const subject = `You Have Been Selected as Independent Lawyer – Case ${p.caseId}`;
   const rows: Array<[string, string | null | undefined]> = [
     ['Case Number', p.caseId],
@@ -464,26 +467,32 @@ export function buildLawyerSelectedNotificationEmail(p: {
   const present = rows.filter(([, v]) => v && String(v).trim());
   const text =
     `Hello ${nameCase(p.lawyerName) || 'there'},\n\n` +
-    `${n.clientName} has selected you as their independent lawyer on ${BRAND} for Case ${p.caseId}.\n\n` +
+    `${n.clientName} has selected you as their independent lawyer on ${BRAND} for Case ${p.caseId}.` +
+    `${intro ? notesText(`Message from ${n.clientName}`, intro) : ''}\n\n` +
     `Notes about the case:\n${present.map(([k, v]) => `${k}: ${v}`).join('\n')}\n\n` +
     `The couple's case manager has reviewed the case. Once both partners have completed their pre-lawyer questionnaires and selected their lawyers, the case will be ready for your review.\n\n` +
+    (intro && n.clientEmail ? `Reply to this email to answer ${n.clientName} directly (${n.clientEmail}).\n\n` : '') +
     `View the case in your lawyer portal: ${p.caseUrl}\n\nTeam ${BRAND}`;
+  const stageNote =
+    'The couple&#39;s case manager has reviewed the case. Once both partners have completed their pre-lawyer questionnaires and selected their lawyers, the case will be ready for your review. You can open the case in your lawyer portal at any time.';
   const html = buildLetsPrenupEmailHtml({
     eyebrow: 'New Client',
     heading: 'You Have Been Selected as Independent Lawyer',
     icon: '⚖️',
     body: `Hello ${esc(nameCase(p.lawyerName) || 'there')},<br/><br/>
-           <strong>${esc(n.clientName)}</strong> has selected you as their independent lawyer on ${BRAND_HTML} for <strong>Case ${esc(p.caseId)}</strong>.`,
+           <strong>${esc(n.clientName)}</strong> has selected you as their independent lawyer on ${BRAND_HTML} for <strong>Case ${esc(p.caseId)}</strong>.` +
+      (intro ? `<br/><br/>${stageNote}` : ''),
     detailsList: present.map(([label, v]) => ({ label: esc(label), value: esc(v) })),
-    highlightBox: {
-      title: 'Notes',
-      content:
-        'The couple&#39;s case manager has reviewed the case. Once both partners have completed their pre-lawyer questionnaires and selected their lawyers, the case will be ready for your review. You can open the case in your lawyer portal at any time.',
-      type: 'info',
-    },
+    // The client's own words matter most, so they take the highlight.
+    highlightBox: intro
+      ? notesBox(`Message from ${n.clientName}`, intro, 'info')
+      : { title: 'Notes', content: stageNote, type: 'info' },
     ctaLabel: 'View Case',
     ctaUrl: p.caseUrl,
-    footerNote: 'This email contains client details. Please do not forward it.',
+    footerNote:
+      (intro && n.clientEmail
+        ? `Reply to this email to answer ${esc(n.clientName)} directly (${esc(n.clientEmail)}).<br/><br/>`
+        : '') + 'This email contains client details. Please do not forward it.',
   });
   return { subject, text, html };
 }
