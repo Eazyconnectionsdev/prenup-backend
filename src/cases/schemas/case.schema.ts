@@ -39,6 +39,9 @@ export class PartnerInviteDetails {
 export const PartnerInviteDetailsSchema =
   SchemaFactory.createForClass(PartnerInviteDetails);
 
+/** How urgent a case is for staff. New cases start LOW. */
+export const CASE_PRIORITIES = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
+
 export const AGREEMENT_TYPES = [
   'prenup-marriage',
   'prenup-civil',
@@ -1089,6 +1092,26 @@ export class Case {
   })
   p2ConfirmedAt?: Date | null;
 
+  // When the case manager last emailed both partners asking them to confirm
+  // their information (CaseManagerService.requestCoupleApproval), and who.
+  @Prop({
+    type: Date,
+    default: null,
+  })
+  coupleApprovalRequestedAt?: Date | null;
+
+  @Prop({
+    type: Types.ObjectId,
+    ref: 'User',
+    default: null,
+  })
+  coupleApprovalRequestedBy?: Types.ObjectId | null;
+
+  // When staff were told the paid case (paidAt) still had no case manager
+  // after 3 hours (UnassignedCaseAlertService); sent once.
+  @Prop({ type: Date, default: null })
+  unassignedAlertSentAt?: Date | null;
+
   // =====================================================
   // LAWYERS
   // =====================================================
@@ -1125,13 +1148,8 @@ export class Case {
   // =====================================================
 
   @Prop({
-    enum: [
-      'LOW',
-      'MEDIUM',
-      'HIGH',
-      'URGENT',
-    ],
-    default: 'MEDIUM',
+    enum: CASE_PRIORITIES,
+    default: 'LOW',
   })
   priority!: string;
 
@@ -1427,6 +1445,14 @@ export const CaseSchema =
 // Sparse unique index so existing documents with caseNumber: null are not
 // forced to conflict while still preventing duplicate caseNumbers.
 CaseSchema.index({ caseNumber: 1 }, { unique: true, sparse: true });
+
+// The fields every case lookup starts from: a partner's own case, the case
+// lists by stage, and a case manager's assigned cases. MongoDB builds these
+// when the server starts if they are missing.
+CaseSchema.index({ owner: 1 });
+CaseSchema.index({ invitedUser: 1 });
+CaseSchema.index({ workflowStatus: 1 });
+CaseSchema.index({ assignedCaseManager: 1 });
 
 // Status, payment and assignment history for the audit reports.
 CaseSchema.plugin(caseTrackingPlugin);

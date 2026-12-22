@@ -8,7 +8,7 @@
 // all in the server log. Every 500 now leaves a line naming the route, the
 // caller and the cause, and is recorded for Admin -> Internal Errors.
 
-import { ArgumentsHost, Catch, HttpException, Logger } from '@nestjs/common';
+import { ArgumentsHost, BadRequestException, Catch, HttpException, Logger } from '@nestjs/common';
 import { BaseExceptionFilter } from '@nestjs/core';
 import { ErrorLogService } from '../errors/error-log.service';
 import { captureRequestErrorInSentry } from '../errors/sentry';
@@ -19,6 +19,25 @@ import { SecurityEventService } from './security-event.service';
 const DENIAL_MESSAGE = /admin only|only (a |an )?(case manager|admin|lawyer)|not allowed|forbidden|not authori[sz]ed|access denied|do not have access|cannot access/i;
 
 const serverErrorLogger = new Logger('ServerError');
+
+/**
+ * A malformed id in the address or the body ("abc" for a case id) made
+ * MongoDB's cast fail and answered 500, as if the server were broken. It is
+ * the caller's mistake, so it is answered 400. Only casts of a string are
+ * treated so: a cast failing on anything else is a bug and stays a 500.
+ */
+export function clientCastError(exception: unknown): BadRequestException | null {
+  const err = exception as { name?: string; kind?: string; value?: unknown; message?: string } | null;
+  if (!err || typeof err !== 'object') return null;
+  if (err.name === 'CastError' && typeof err.value === 'string') {
+    return new BadRequestException(err.kind === 'ObjectId' ? 'Invalid id' : 'Invalid value');
+  }
+  // new Types.ObjectId("abc")
+  if (err.name === 'BSONError' && /24 character hex string|12 byte|integer/i.test(err.message ?? '')) {
+    return new BadRequestException('Invalid id');
+  }
+  return null;
+}
 
 @Catch()
 export class SecurityExceptionFilter extends BaseExceptionFilter {
@@ -31,6 +50,7 @@ export class SecurityExceptionFilter extends BaseExceptionFilter {
   }
 
   catch(exception: unknown, host: ArgumentsHost) {
+    exception = clientCastError(exception) ?? exception;
     try {
       if (host.getType() === 'http') {
         if (exception instanceof HttpException) this.maybeLog(exception, host);

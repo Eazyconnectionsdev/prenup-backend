@@ -24,6 +24,14 @@ export class AuthService {
 
   private static readonly RESEND_COOLDOWN_MS = 60 * 1000;
 
+  /** Tries allowed against one emailed sign-up code. */
+  private static readonly MAX_OTP_TRIES = 5;
+
+  // One answer for an unknown address, a verified one, a wrong code and too
+  // many tries, so the check cannot be used to find out who has an account.
+  private static readonly OTP_REFUSED =
+    'That code is not right, or it is no longer valid. After 5 wrong tries, request a new code.';
+
   private static readonly DUMMY_HASH =
     '$2b$10$CwTycUXWue0Thq9StjUM0uJ8.4V8y1o0xqJ1vYk0M3m1m2uZ5s3gC';
 
@@ -107,10 +115,10 @@ export class AuthService {
       Number(this.config.get('OTP_EXPIRY_MINUTES') || 10) * 60 * 1000,
     );
 
-    // store OTP on user
+    // Stored only as a keyed hash: the database never holds the code itself.
     await this.usersService.setEmailVerificationOtp(
       user._id.toString(),
-      otp,
+      this.hashOtp(user._id.toString(), otp),
       expires,
     );
 
@@ -126,7 +134,25 @@ export class AuthService {
       this.logger.error('Failed to send verification OTP', err as any);
     }
 
-    return { otp, expiresAt: expires.getTime() };
+    return { expiresAt: expires.getTime() };
+  }
+
+  /** The stored form of an emailed code, keyed to the account it was sent for. */
+  private hashOtp(userId: string, otp: string): string {
+    const key = this.config.get<string>('JWT_SECRET') || 'prenup-otp';
+    return (
+      'hmac:' +
+      crypto.createHmac('sha256', key).update(`${userId}:${otp}`).digest('hex')
+    );
+  }
+
+  private otpMatches(userId: string, stored: string, given: string): boolean {
+    // Codes sent before they were hashed are stored as the digits; they
+    // expire within minutes of this change.
+    const expected = stored.startsWith('hmac:') ? this.hashOtp(userId, given) : given;
+    const a = Buffer.from(stored);
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
   }
 
   async verifyRegistrationOtp(email: string, otp: string, ip?: string): Promise<any> {
@@ -135,17 +161,24 @@ export class AuthService {
     if (!normalizedEmail) throw new BadRequestException('Email required');
 
     const user = await this.usersService.findByEmail(normalizedEmail);
-    if (!user) throw new NotFoundException('User not found');
+    if (!user?.emailVerificationOtp) {
+      throw new BadRequestException(AuthService.OTP_REFUSED);
+    }
+    const userId = user._id.toString();
 
-    if (!user.emailVerificationOtp || user.emailVerificationOtp !== otp) {
-      throw new BadRequestException('Invalid OTP');
+    // Every try is counted before the code is compared, so guessing stops
+    // after MAX_OTP_TRIES; a new code (resend) starts the count again.
+    if (!(await this.usersService.countOtpTry(userId, AuthService.MAX_OTP_TRIES))) {
+      throw new BadRequestException(AuthService.OTP_REFUSED);
+    }
+    if (!this.otpMatches(userId, user.emailVerificationOtp, String(otp ?? ''))) {
+      throw new BadRequestException(AuthService.OTP_REFUSED);
     }
     if (
-
       !user.emailVerificationOtpExpires ||
       user.emailVerificationOtpExpires < new Date()
     ) {
-      throw new BadRequestException('OTP expired');
+      throw new BadRequestException('This code has expired. Please request a new one.');
     }
 
     await this.usersService.markEmailVerified(user._id.toString());
@@ -362,6 +395,20 @@ export class AuthService {
     return crypto.createHash('sha256').update(token).digest('hex');
   }
 
+  /**
+   * The case keeps only a hash of the emailed invite token ("sha256:..."). An
+   * invite sent before that change holds the token itself until it expires.
+   */
+  private static inviteTokenMatches(stored: string | null | undefined, given: unknown): boolean {
+    if (!stored || typeof given !== 'string' || !given) return false;
+    const expected = stored.startsWith('sha256:')
+      ? `sha256:${PartnerInviteService.hashToken(given)}`
+      : given;
+    const a = Buffer.from(stored);
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
   async acceptInvite(
     caseId: string,
     token: string,
@@ -382,6 +429,7 @@ export class AuthService {
 
     }
 
+<<<<<<< HEAD
     // One partner per case. Checked before the token, because accepting clears
     // the token: a repeat submit or a reused link would otherwise be told
     // "Invalid token" for an invitation that in fact worked.
@@ -395,6 +443,9 @@ export class AuthService {
       !caseDoc.inviteToken ||
       caseDoc.inviteToken !== token
     ) {
+=======
+    if (!AuthService.inviteTokenMatches(caseDoc.inviteToken, token)) {
+>>>>>>> main
       throw new BadRequestException(
         'Invalid token',
       );
@@ -648,16 +699,6 @@ export class AuthService {
     };
   }
 
-  generateRandomPassword(length = 12): string {
-    const chars =
-      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()';
-    let result = '';
-    for (let i = 0; i < length; i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    return result;
-  }
-
   async updateUserProfile(id: string, updateDto: UpdateUserDto): Promise<User> {
     const findUser = await this.usersService.findById(id);
 
@@ -713,7 +754,8 @@ export class AuthService {
   private generateNumericOtp(length = 6): string {
     const min = Math.pow(10, length - 1);
     const max = Math.pow(10, length) - 1;
-    const n = Math.floor(Math.random() * (max - min + 1)) + min;
+    // crypto.randomInt, not Math.random: the code must not be predictable.
+    const n = crypto.randomInt(min, max + 1);
     return n.toString();
   }
 }

@@ -1,5 +1,12 @@
 
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+  OnModuleInit,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcrypt';
@@ -12,6 +19,7 @@ import { Enquiry, EnquiryDocument } from './schemas/enquiry.schema';
 import { CreateLawyerDto } from './dto/create-lawyer.dto';
 import { CreateLawyerDocumentDto } from './dto/create-lawyer-document.dto';
 import { CreateCaseManagerDto } from './dto/create-case-manager.dto';
+import { UpdateCaseManagerDto } from './dto/update-case-manager.dto';
 import { CreateCompanyDto } from './dto/create-company.dto';
 import { CreateCompanyDocumentDto } from './dto/create-company-document.dto';
 import { S3Service } from '../common/s3.service';
@@ -20,6 +28,10 @@ import { MailService } from '../mail/mail.service';
 import { User, UserDocument } from '../users/schemas/user.schema';
 import { Case, CaseDocument, CaseWorkflowStatus } from '../cases/schemas/case.schema';
 import { Settings, SettingsDocument } from './schemas/settings.schema';
+
+const ADMIN_ROLES = ['admin', 'superadmin'];
+// 'lawyer' is left out: a lawyer's login is made with their profile.
+const ASSIGNABLE_ROLES = ['end_user', 'case_manager', ...ADMIN_ROLES];
 
 export const MAX_COMPANY_FILE_BYTES = 10 * 1024 * 1024;
 
@@ -56,7 +68,7 @@ const COMPANY_OPTIONAL_FIELDS = [
 ] as const;
 
 @Injectable()
-export class AdminService {
+export class AdminService implements OnModuleInit {
   private readonly logger = new Logger(AdminService.name);
 
   constructor(
@@ -72,6 +84,21 @@ export class AdminService {
     private mailService: MailService,
   ) {}
 
+
+  /**
+   * Role changes used to write 'user' for a client. It is not a role, so the
+   * account could open nothing and failed to save; 'end_user' was meant.
+   */
+  async onModuleInit() {
+    try {
+      const { modifiedCount } = await this.userModel
+        .updateMany({ role: 'user' }, { $set: { role: 'end_user' } })
+        .exec();
+      if (modifiedCount) this.logger.log(`Repaired ${modifiedCount} account(s) with the invalid role 'user'`);
+    } catch (err: any) {
+      this.logger.error(`Could not repair accounts with the invalid role 'user': ${err?.message}`);
+    }
+  }
 
   // ---------------- Dashboard -----------------
   async getDashboard() {
@@ -326,19 +353,46 @@ export class AdminService {
     return u;
   }
 
-  async updateUserRole(id: string, role: string, actorId: string) {
+  /**
+   * Who may change another account's role, or switch the account off: never
+   * your own, and only a super admin for an admin or super admin account.
+   * Returns the account's role as checked.
+   */
+  private async assertMayManageAccount(id: string, actor: { id?: any; _id?: any; role?: string }): Promise<string> {
     if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid user id');
-    const allowed = ['user', 'admin', 'superadmin', 'case_manager'];
-    if (!allowed.includes(role)) throw new BadRequestException('Invalid role');
+    const target = await this.userModel.findById(id).select('role').lean().exec();
+    if (!target) throw new NotFoundException('User not found');
+    if (String(target._id) === String(actor.id ?? actor._id)) {
+      throw new ForbiddenException('You cannot change your own account here.');
+    }
+    if (ADMIN_ROLES.includes(target.role) && actor.role !== 'superadmin') {
+      throw new ForbiddenException('Only a super admin can change an admin account.');
+    }
+    return target.role;
+  }
+
+  async updateUserRole(id: string, role: string, actor: { id?: any; _id?: any; role?: string }) {
+    if (!ASSIGNABLE_ROLES.includes(role)) {
+      throw new BadRequestException(
+        role === 'lawyer'
+          ? 'Add lawyers from the Lawyers list, so that their login has a lawyer profile.'
+          : 'Invalid role',
+      );
+    }
+    const current = await this.assertMayManageAccount(id, actor);
+    if (ADMIN_ROLES.includes(role) && actor.role !== 'superadmin') {
+      throw new ForbiddenException('Only a super admin can make someone an admin.');
+    }
+    // Matched on the role that was checked, in case it has just changed.
     const updated = await this.userModel
-      .findByIdAndUpdate(id, { role }, { new: true })
+      .findOneAndUpdate({ _id: id, role: current }, { role }, { new: true, runValidators: true })
       .exec();
-    if (!updated) throw new NotFoundException('User not found');
+    if (!updated) throw new NotFoundException('This account has just changed. Please try again.');
     return updated;
   }
 
-  async deactivateUser(id: string, actorId: string) {
-    if (!Types.ObjectId.isValid(id)) throw new BadRequestException('Invalid user id');
+  async deactivateUser(id: string, actor: { id?: any; _id?: any; role?: string }) {
+    await this.assertMayManageAccount(id, actor);
     // Partner 1 (whoever paid for the case) cannot be deleted: the case, its
     // payment and Partner 2 all depend on them, archived cases included.
     const asPartner1 = await this.caseModel
@@ -772,6 +826,10 @@ export class AdminService {
     const { companyId, companyName } = await this.assertCompanyExists(payload.company);
     const email = payload.workEmail.trim().toLowerCase();
     let user: any = await this.findLawyerUser(current);
+    // This sets the login's email and password, so never an admin's.
+    if (user && ADMIN_ROLES.includes(user.role)) {
+      throw new ForbiddenException('This lawyer profile is linked to an admin account.');
+    }
 
     const link: Record<string, any> = {};
     if (!user) {
@@ -930,6 +988,67 @@ export class AdminService {
   }
 
   /**
+   * An admin edits a case manager's account: name, login email, phone,
+   * jurisdiction, and (optionally) a new password. Only case manager accounts
+   * can be changed here, and the email must not belong to another account.
+   */
+  async updateCaseManager(userId: string, dto: UpdateCaseManagerDto) {
+    if (!Types.ObjectId.isValid(userId)) throw new BadRequestException('Invalid user id');
+    const target = await this.userModel.findById(userId).select('role').lean().exec();
+    if (!target) throw new NotFoundException('Case manager not found');
+    if ((target as any).role !== 'case_manager') {
+      throw new BadRequestException('This account is not a case manager.');
+    }
+
+    const set: Record<string, any> = {};
+    if (dto.firstName !== undefined) {
+      const firstName = dto.firstName.trim();
+      if (!firstName) throw new BadRequestException('First name cannot be empty');
+      set.firstName = firstName;
+    }
+    if (dto.lastName !== undefined) set.lastName = dto.lastName.trim() || null;
+    if (dto.phone !== undefined) set.phone = dto.phone.trim() || null;
+    if (dto.email !== undefined) {
+      const email = dto.email.trim().toLowerCase();
+      const taken = await this.userModel
+        .exists({ email, _id: { $ne: new Types.ObjectId(userId) } })
+        .exec();
+      if (taken) throw new BadRequestException(`Another account already uses ${email}.`);
+      set.email = email;
+      // Admin-managed: the new address counts as verified, like a new account.
+      set.emailVerified = true;
+    }
+    if (dto.jurisdiction !== undefined) {
+      const list = (Array.isArray(dto.jurisdiction) ? dto.jurisdiction : String(dto.jurisdiction).split(','))
+        .map((j) => String(j).trim())
+        .filter(Boolean);
+      if (!list.length) throw new BadRequestException('Choose at least one jurisdiction.');
+      set.jurisdiction = list.join(', ');
+      set.primaryJurisdiction = set.jurisdiction;
+    }
+    if (dto.password) set.passwordHash = await bcrypt.hash(dto.password, 10);
+    if (!Object.keys(set).length) throw new BadRequestException('Nothing to change.');
+
+    const updated: any = await this.userModel
+      .findOneAndUpdate({ _id: userId, role: 'case_manager' }, { $set: set }, { new: true, runValidators: true })
+      .lean()
+      .exec();
+    if (!updated) throw new NotFoundException('This account has just changed. Please try again.');
+    return {
+      _id: updated._id,
+      email: updated.email,
+      firstName: updated.firstName,
+      lastName: updated.lastName ?? null,
+      phone: updated.phone ?? null,
+      role: updated.role,
+      jurisdiction: updated.jurisdiction ?? null,
+      primaryJurisdiction: updated.primaryJurisdiction ?? null,
+      active: updated.active !== false,
+      passwordChanged: Boolean(dto.password),
+    };
+  }
+
+  /**
    * Update a Case Manager's assigned jurisdiction.
    */
   async updateCaseManagerJurisdiction(
@@ -941,11 +1060,17 @@ export class AdminService {
       throw new BadRequestException('Invalid user ID');
     }
 
-    const value = (jurisdiction || primaryJurisdiction || 'England').trim();
+    const raw = jurisdiction || primaryJurisdiction || 'England';
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new BadRequestException('Invalid jurisdiction');
+    }
+    const value = raw.trim();
 
+    // Only a case manager account has a jurisdiction; any other account (a
+    // client, a lawyer, an admin) is left alone.
     const user = await this.userModel
-      .findByIdAndUpdate(
-        userId,
+      .findOneAndUpdate(
+        { _id: userId, role: 'case_manager' },
         {
           $set: {
             jurisdiction: value,
@@ -959,6 +1084,9 @@ export class AdminService {
       .exec();
 
     if (!user) {
+      if (await this.userModel.exists({ _id: userId })) {
+        throw new BadRequestException('This account is not a case manager.');
+      }
       throw new NotFoundException('Case manager not found');
     }
 

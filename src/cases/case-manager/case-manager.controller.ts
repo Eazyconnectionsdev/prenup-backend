@@ -9,6 +9,7 @@ import {
   Param,
   Post,
   Req,
+  Res,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -17,12 +18,14 @@ import {
 } from '@nestjs/common';
 
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
 
 import { JwtAuthGuard } from '../../common/jwt-auth.guard';
 import { Roles } from '../../common/roles.decorator';
 import { RolesGuard } from '../../common/roles.guard';
 
 import { CaseManagerService } from './case-manager.service';
+import { MAX_CASE_FILE_BYTES, sendCaseFile } from '../case-files/case-files.service';
 
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
 import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
@@ -30,6 +33,8 @@ import { ReturnDraftDto } from './dto/return-draft.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
 import { CreateNoteDto } from './dto/create-note.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
+import { AGREEMENT_UPLOAD } from '../../common/upload-rules';
+import { RequestCoupleApprovalDto } from './dto/request-couple-approval.dto';
 
 @Controller('case-manager')
 // Every route here acts on any case (list, approve, assign lawyers, return to
@@ -171,12 +176,14 @@ export class CaseManagerController {
   async requestCoupleApproval(
     @Req() req,
     @Param('caseId') caseId: string,
+    @Body() dto: RequestCoupleApprovalDto,
   ) {
     const user = this.ensureUser(req);
 
     return this.caseManagerService.requestCoupleApproval(
       caseId,
       user.id,
+      dto?.emailMessage,
     );
   }
 
@@ -184,7 +191,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('review')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadP1Confirmation(
     @Req() req,
@@ -204,7 +211,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('review')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadP2Confirmation(
     @Req() req,
@@ -279,7 +286,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('casework')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', { limits: { fileSize: MAX_CASE_FILE_BYTES } }),
   )
   async uploadDocument(
     @Req() req,
@@ -297,11 +304,24 @@ export class CaseManagerController {
 
   @Get(':caseId/documents')
   async getDocuments(
+    @Req() req,
     @Param('caseId') caseId: string,
   ) {
     return this.caseManagerService.getDocuments(
       caseId,
+      this.ensureUser(req),
     );
+  }
+
+  @Get(':caseId/documents/:documentId/download')
+  async downloadDocument(
+    @Req() req,
+    @Param('caseId') caseId: string,
+    @Param('documentId') documentId: string,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const user = this.ensureUser(req);
+    return sendCaseFile(res, await this.caseManagerService.openDocument(caseId, documentId, user));
   }
 
   @Delete(':caseId/documents/:documentId')
@@ -317,7 +337,7 @@ export class CaseManagerController {
     return this.caseManagerService.deleteDocument(
       caseId,
       documentId,
-      user.id,
+      user,
     );
   }
 
@@ -444,7 +464,7 @@ export class CaseManagerController {
   @UseGuards(CmActionGuard)
   @CmAction('review')
   @UseInterceptors(
-    FileInterceptor('file'),
+    FileInterceptor('file', AGREEMENT_UPLOAD),
   )
   async uploadAgreement(
     @Req() req,

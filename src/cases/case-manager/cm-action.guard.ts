@@ -65,6 +65,25 @@ const NOT_HANDED_OVER = [
 
 const idOf = (v: any): string => (v ? String(v._id ?? v) : '');
 
+export const OTHER_CASE_MANAGER_MESSAGE =
+  'This case is assigned to another case manager. Only they or an admin can change it.';
+
+/**
+ * Once a case is assigned, only that case manager (or an admin) may change
+ * anything on it. Other staff roles pass; an unassigned case is open to every
+ * case manager, so one of them can pick it up.
+ */
+export function assertNotAnotherCasesManager(
+  c: any,
+  actor: { id?: any; _id?: any; role?: string },
+): void {
+  if (actor?.role !== 'case_manager') return;
+  const assigned = idOf(c?.assignedCaseManager);
+  if (assigned && assigned !== idOf(actor.id ?? actor._id)) {
+    throw new ForbiddenException(OTHER_CASE_MANAGER_MESSAGE);
+  }
+}
+
 export function isCasePaid(c: any): boolean {
   const status = String(c?.paymentStatus ?? '').toUpperCase();
   if (status === 'REFUNDED' || status === 'PARTIALLY_REFUNDED') return false;
@@ -96,6 +115,7 @@ export function assertCmMayAct(
     if (status !== CaseWorkflowStatus.COMPLETED) {
       throw new BadRequestException('Only a completed case can be archived.');
     }
+    assertNotAnotherCasesManager(c, actor);
     return;
   }
 
@@ -126,7 +146,7 @@ export function assertCmMayAct(
     throw new ForbiddenException('Assign this case to a case manager first.');
   }
   if (assigned !== idOf(actor.id ?? actor._id)) {
-    throw new ForbiddenException('This case is assigned to another case manager.');
+    throw new ForbiddenException(OTHER_CASE_MANAGER_MESSAGE);
   }
 }
 

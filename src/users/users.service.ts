@@ -160,8 +160,31 @@ export class UsersService {
       .findByIdAndUpdate(userId, {
         emailVerificationOtp: otp,
         emailVerificationOtpExpires: expires,
+        emailVerificationOtpAttempts: 0,
       })
       .exec();
+  }
+
+  /**
+   * Counts one try of the emailed code. False once `max` tries have been
+   * used, so the code then fails even when right. Counted in one update, so
+   * tries sent at the same moment cannot slip past the limit.
+   */
+  async countOtpTry(userId: string, max: number): Promise<boolean> {
+    if (!Types.ObjectId.isValid(userId)) return false;
+    const result = await this.userModel
+      .updateOne(
+        {
+          _id: userId,
+          $or: [
+            { emailVerificationOtpAttempts: { $exists: false } },
+            { emailVerificationOtpAttempts: { $lt: max } },
+          ],
+        },
+        { $inc: { emailVerificationOtpAttempts: 1 } },
+      )
+      .exec();
+    return result.modifiedCount === 1;
   }
 
   async clearEmailVerificationOtp(userId: string): Promise<void> {
@@ -169,7 +192,11 @@ export class UsersService {
       throw new BadRequestException('Invalid user id');
     await this.userModel
       .findByIdAndUpdate(userId, {
-        $unset: { emailVerificationOtp: '', emailVerificationOtpExpires: '' },
+        $unset: {
+          emailVerificationOtp: '',
+          emailVerificationOtpExpires: '',
+          emailVerificationOtpAttempts: '',
+        },
       })
       .exec();
   }
@@ -191,15 +218,6 @@ export class UsersService {
   }
 
   // Utility: generate random friendly password
-  generateRandomPassword(length = 12): string {
-    const chars =
-      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()';
-    let result = '';
-    for (let i = 0; i < length; i++) {
-      result += chars.charAt(Math.floor(Math.random() * chars.length));
-    }
-    return result;
-  }
 
 
 async updateProfile(

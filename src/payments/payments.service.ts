@@ -28,6 +28,7 @@ import {
 import { getNextSeq } from '../utils/case-number.util';
 import { chosenAgreementType } from '../cases/service-pricing';
 import { MailService } from '../mail/mail.service';
+import { applyPaymentPriority } from '../cases/ceremony-priority';
 
 // Front-end pages Stripe Checkout may return to.
 const CHECKOUT_RETURN_PATHS = ['/onboarding', '/dashboard2'];
@@ -626,6 +627,7 @@ export class PaymentsService {
   }
 
   private async markCasePaid(c: CaseDocument, reason: string, payerId: string | null = null) {
+    let closeCeremony: ReturnType<typeof applyPaymentPriority> = null;
     if (this.isPaid(c)) {
       // Should not happen (the claim stops a second checkout), but never let a
       // second payment change who Partner 1 is.
@@ -638,11 +640,18 @@ export class PaymentsService {
       if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.NOT_PAID) {
         c.workflowStatus = CaseWorkflowStatus.DRAFT;
       }
+      // A ceremony the couple acknowledged as close makes the case High priority.
+      closeCeremony = applyPaymentPriority(c);
       // The payer is Partner 1 from now on (case-roles.ts).
       await establishCaseRoles(this.roleModels, c, payerId);
       await c.save();
     });
     await releasePaymentClaim(this.roleModels, String(c._id));
+    if (closeCeremony) {
+      void this.mailService
+        .sendCeremonyApproachingToCaseManagers(c, closeCeremony)
+        .catch((err) => this.logger.error(`Close-ceremony email failed for case ${c.caseNumber ?? c._id}: ${err?.message ?? err}`));
+    }
     await setAsideDuplicateDrafts(this.roleModels, c);
     await this.userModel.updateOne({ _id: c.owner }, { $set: { paymentDone: true } });
   }
@@ -997,9 +1006,15 @@ export class PaymentsService {
       if (!c.workflowStatus || c.workflowStatus === CaseWorkflowStatus.NOT_PAID) {
         c.workflowStatus = CaseWorkflowStatus.DRAFT;
       }
+      const closeCeremony = applyPaymentPriority(c);
       // Nobody in the couple paid, so the provisional owner is Partner 1.
       await establishCaseRoles(this.roleModels, c, null);
       await c.save();
+      if (closeCeremony) {
+        void this.mailService
+          .sendCeremonyApproachingToCaseManagers(c, closeCeremony)
+          .catch((err) => this.logger.error(`Close-ceremony email failed for case ${c.caseNumber ?? c._id}: ${err?.message ?? err}`));
+      }
       await setAsideDuplicateDrafts(this.roleModels, c);
       await this.userModel.updateOne({ _id: c.owner }, { $set: { paymentDone: true } });
 

@@ -5,6 +5,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 
 import { InjectModel } from '@nestjs/mongoose';
@@ -23,7 +24,8 @@ import { Lawyer } from '../schemas/lawyer.schema';
 import { ReturnDraftDto } from './dto/return-draft.dto';
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
 import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
-import { caseLawyerIds } from '../case-access.util';
+import { LawyerSide, caseLawyerIds } from '../case-access.util';
+import { SAME_FIRM_FOR_STAFF, assertDifferentFirm, firmIdOf } from '../lawyer-firm';
 import { CreateNoteDto } from './dto/create-note.dto';
 import { CreateVersionDto } from './dto/create-version.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
@@ -31,9 +33,8 @@ import {
   CaseManagerNote,
 } from '../../cases/schemas/case_manager_notes.schema';
 
-import {
-  CaseDocumentEntity,
-} from '../../cases/schemas/case_documents.schema';
+import { DocumentCategory } from '../../cases/schemas/case_documents.schema';
+import { CaseFilesService } from '../case-files/case-files.service';
 
 import {
   CaseVersion,
@@ -77,8 +78,7 @@ export class CaseManagerService {
     @InjectModel(CaseManagerNote.name)
     private readonly noteModel: Model<CaseManagerNote>,
 
-    @InjectModel(CaseDocumentEntity.name)
-    private readonly documentModel: Model<CaseDocumentEntity>,
+    private readonly caseFiles: CaseFilesService,
 
     @InjectModel(CaseVersion.name)
     private readonly versionModel: Model<CaseVersion>,
@@ -740,25 +740,68 @@ export class CaseManagerService {
   // COUPLE APPROVALS
   // ====================================================
 
+  /**
+   * Emails both partners asking them to confirm their information; a reply
+   * goes to the case manager, who uploads it as that partner's confirmation
+   * document. The case records when it was last asked and by whom. Nothing is
+   * recorded when no email could be sent, so the case manager can try again.
+   */
   async requestCoupleApproval(
     caseId: string,
     userId: string,
+    message?: string | null,
   ) {
+    const c = await this.caseModel
+      .findById(caseId)
+      .select('owner invitedUser invitedEmail partnerInviteDetails assignedCaseManager caseNumber')
+      .lean()
+      .exec();
+    if (!c) throw new NotFoundException('Case not found');
+
+    const { sent, failed } = await this.mailService.sendCoupleConfirmationRequest(c, {
+      message,
+      actorId: userId,
+    });
+    if (!sent.length) {
+      throw new ServiceUnavailableException(
+        'The email to the partners could not be sent. Please try again.',
+      );
+    }
+
+    const requestedAt = new Date();
+    await this.caseModel
+      .updateOne(
+        { _id: c._id },
+        {
+          $set: {
+            coupleApprovalRequestedAt: requestedAt,
+            coupleApprovalRequestedBy: Types.ObjectId.isValid(userId) ? new Types.ObjectId(userId) : null,
+          },
+        },
+      )
+      .exec();
+
+    const notes =
+      (failed.length
+        ? `Asked to confirm their information by email; ${failed.length} of ${sent.length + failed.length} emails could not be sent`
+        : 'Both partners asked to confirm their information by email') +
+      (message?.trim() ? `\nMessage: ${message.trim()}` : '');
     this.recordAudit({
       caseId,
       userId,
       action: AuditAction.COUPLE_APPROVAL_REQUESTED,
       stage: 'Couple confirmation',
-      notes: 'Both partners asked to confirm',
+      notes,
     });
 
     await this.createTimelineEntry(
       caseId,
       userId,
       'COUPLE_APPROVAL_REQUESTED',
+      notes,
     );
 
-    return { success: true };
+    return { success: true, requestedAt, sent: sent.length, failed: failed.length };
   }
 
   async uploadP1Confirmation(
@@ -785,9 +828,11 @@ export class CaseManagerService {
       );
     }
 
-    // Kept with the case documents, like the other files the case manager
-    // attaches (it used to be discarded, and only the flag set).
-    await this.uploadDocument(caseId, file, userId);
+    // Stored before the flag is set: no file, no confirmation.
+    await this.uploadDocument(caseId, file, userId, {
+      category: DocumentCategory.COUPLE_CONFIRMATION,
+      side: 'P1',
+    });
 
     c.p1Confirmed = true;
 
@@ -832,9 +877,11 @@ export class CaseManagerService {
       );
     }
 
-    // Kept with the case documents, like the other files the case manager
-    // attaches (it used to be discarded, and only the flag set).
-    await this.uploadDocument(caseId, file, userId);
+    // Stored before the flag is set: no file, no confirmation.
+    await this.uploadDocument(caseId, file, userId, {
+      category: DocumentCategory.COUPLE_CONFIRMATION,
+      side: 'P2',
+    });
 
     c.p2Confirmed = true;
 
@@ -967,6 +1014,7 @@ export class CaseManagerService {
     if (lawyer.status === 'unavailable' || lawyer.status === 'archived') {
       throw new BadRequestException('This lawyer is not taking cases at the moment.');
     }
+    await assertDifferentFirm(this.lawyerModel, lawyer, current[other], SAME_FIRM_FOR_STAFF);
     const previous: any = before ? await this.lawyerModel.findById(before).lean() : null;
 
     const lawyerObjId = new Types.ObjectId(dto.lawyerId);
@@ -1072,6 +1120,9 @@ export class CaseManagerService {
       throw new BadRequestException(
         'Lawyer not found',
       );
+    }
+    if (firmIdOf(p1Lawyer) && firmIdOf(p1Lawyer) === firmIdOf(p2Lawyer)) {
+      throw new BadRequestException('The two lawyers must be from different firms.');
     }
 
 
@@ -1230,40 +1281,14 @@ export class CaseManagerService {
   }
   async uploadDocument(
     caseId: string,
-    file: any,
+    file: Express.Multer.File | undefined,
     userId: string,
+    about: { category?: DocumentCategory; side?: LawyerSide } = {},
   ) {
-    if (!file) {
-      throw new BadRequestException('No file provided for upload');
-    }
-
-    const safeName = file?.filename ?? file?.originalname ?? ('document-' + Date.now());
-    const originalName = file?.originalname ?? safeName;
-    const fileUrl = file?.path ?? file?.location ?? file?.filename ?? originalName;
-
-    const document =
-      await this.documentModel.create({
-        caseId:
-          new Types.ObjectId(caseId),
-
-        fileName:
-          safeName,
-
-        originalName:
-          originalName,
-
-        mimeType:
-          file?.mimetype || 'application/octet-stream',
-
-        fileSize:
-          file?.size || 0,
-
-        fileUrl:
-          fileUrl,
-
-        uploadedBy:
-          new Types.ObjectId(userId),
-      });
+    const document = await this.caseFiles.store(caseId, file, userId, {
+      category: DocumentCategory.CM_ATTACHMENT,
+      ...about,
+    });
 
     this.recordAudit({
       caseId,
@@ -1273,7 +1298,7 @@ export class CaseManagerService {
       entityType: 'CaseDocument',
       entityId: (document as any)._id,
       stage: 'Case documents',
-      notes: originalName,
+      notes: document.originalName,
     });
 
     await this.createTimelineEntry(
@@ -1285,32 +1310,24 @@ export class CaseManagerService {
     return document;
   }
 
-  async getDocuments(
-    caseId: string,
-  ) {
-    return this.documentModel
-      .find({
-        caseId:
-          new Types.ObjectId(caseId),
-      })
-      .sort({
-        createdAt: -1,
-      })
-      .populate('uploadedBy');
+  getDocuments(caseId: string, actor: any) {
+    return this.caseFiles.list(caseId, actor);
+  }
+
+  openDocument(caseId: string, documentId: string, actor: any) {
+    return this.caseFiles.open(caseId, documentId, actor);
   }
 
   async deleteDocument(
     caseId: string,
     documentId: string,
-    userId: string,
+    actor: any,
   ) {
-    await this.documentModel.findByIdAndDelete(
-      documentId,
-    );
+    await this.caseFiles.remove(caseId, documentId, actor);
 
     await this.createAuditLog(
       caseId,
-      userId,
+      actor.id,
       'DOCUMENT_DELETED',
     );
 

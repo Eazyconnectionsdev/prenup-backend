@@ -19,6 +19,8 @@ import {
   buildCmPreLawyerCompletedEmail,
   buildCmReturnedForCorrectionsEmail,
   buildCmApprovedConfirmationEmail,
+  buildCmCeremonyApproachingEmail,
+  buildCaseStillUnassignedEmail,
 } from './templates/case-manager.templates';
 import {
   buildPartnerInviteEmail,
@@ -38,6 +40,7 @@ import {
   buildPaymentFailedEmail,
   buildCoupleCaseManagerAssignedEmail,
   buildCaseReturnedForCorrectionsEmail,
+  buildCoupleConfirmationRequestEmail,
   buildCaseApprovedByCaseManagerEmail,
   buildPreLawyerQuestionnaireCompletedEmail,
   buildLawyerSelectedByYouEmail,
@@ -830,6 +833,88 @@ export class MailService implements OnModuleInit {
   }
 
   /**
+   * The case was paid for with the ceremony close, so it is High priority:
+   * the assigned case manager is told, or every active case manager when the
+   * case has none yet.
+   */
+  async sendCeremonyApproachingToCaseManagers(
+    caseDoc: any,
+    ceremony: { date: string; daysLeft: number | null },
+  ) {
+    if (!caseDoc) return;
+    const caseId = getDisplayCaseId(caseDoc);
+    const [partner1, partner2] = await this.partnerNames(caseDoc);
+    const { recipients } = await this.caseManagerRecipientsFor(caseDoc);
+    if (!recipients.length) {
+      this.logger.warn(`Case ${caseId}: ceremony is close but there is no case manager to email`);
+      return;
+    }
+    const ceremonyDate = formatEmailDate(`${ceremony.date}T12:00:00Z`) || ceremony.date;
+    await Promise.all(
+      recipients.map((r) =>
+        this.sendRaw({
+          to: r.email!,
+          ...buildCmCeremonyApproachingEmail({
+            caseId,
+            partner1,
+            partner2,
+            caseUrl: this.staffCaseUrl(caseDoc, r.role),
+            ceremonyDate,
+            daysLeft: ceremony.daysLeft,
+          }),
+        }).catch(() => null),
+      ),
+    );
+  }
+
+  /**
+   * A paid case still has no case manager after `hours` hours: every active
+   * case manager and admin is told. Returns how many emails were sent.
+   */
+  async sendCaseStillUnassigned(caseDoc: any, hours: number): Promise<number> {
+    if (!caseDoc) return 0;
+    const staff = (await this.userModel
+      .find(
+        { role: { $in: ['case_manager', 'admin', 'superadmin'] }, active: { $ne: false } },
+        { email: 1, role: 1 },
+      )
+      .lean()
+      .exec()) as Array<{ email?: string; role?: string }>;
+    const seen = new Set<string>();
+    const to = staff.filter((s) => {
+      const email = s.email?.trim().toLowerCase();
+      if (!email || seen.has(email)) return false;
+      seen.add(email);
+      return true;
+    });
+    if (!to.length) {
+      this.logger.warn(`Case ${getDisplayCaseId(caseDoc)} has no case manager, and there is no staff member to email`);
+      return 0;
+    }
+    const caseId = getDisplayCaseId(caseDoc);
+    const [partner1, partner2] = await this.partnerNames(caseDoc);
+    const paidAt = formatEmailDate(caseDoc.paidAt);
+    const sent = await Promise.all(
+      to.map((s) =>
+        this.sendRaw({
+          to: s.email!.trim(),
+          ...buildCaseStillUnassignedEmail({
+            caseId,
+            partner1,
+            partner2,
+            caseUrl: this.staffCaseUrl(caseDoc, s.role),
+            hours,
+            paidAt,
+          }),
+        })
+          .then(() => true)
+          .catch(() => false),
+      ),
+    );
+    return sent.filter(Boolean).length;
+  }
+
+  /**
    * Someone (an admin, or another case manager) assigned the case to a case
    * manager: tell that case manager. Not sent when they assigned it to
    * themselves; the caller decides that.
@@ -1006,6 +1091,50 @@ export class MailService implements OnModuleInit {
     if (assigned?.email) return assigned;
     const actor = await this.resolveUser(actorId);
     return actor?.email && actor.active !== false ? actor : null;
+  }
+
+  /**
+   * The case manager asks both partners to confirm their information. A reply
+   * goes to the case manager, who files it as that partner's confirmation
+   * document. Says who was emailed and who could not be, so the case manager
+   * knows when an email did not go.
+   */
+  async sendCoupleConfirmationRequest(
+    caseDoc: any,
+    opts?: { message?: string | null; actorId?: any },
+  ): Promise<{ sent: string[]; failed: string[] }> {
+    const result = { sent: [] as string[], failed: [] as string[] };
+    if (!caseDoc) return result;
+    const caseId = getDisplayCaseId(caseDoc);
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const cm = await this.caseManagerCopyRecipient(caseDoc, opts?.actorId);
+    // An account without a name is named by its email address: say "Your
+    // Case Manager" then, not the address.
+    const managerName = cm?.name && !cm.name.includes('@') ? cm.name : null;
+    const dashboardUrl = this.appUrl(CLIENT_PATHS.dashboard);
+
+    const people: MailUser[] = [];
+    for (const u of [p1, p2]) {
+      if (u?.email && !people.some((x) => x.email === u.email)) people.push(u);
+    }
+    await Promise.all(
+      people.map(async (u) => {
+        const mail = buildCoupleConfirmationRequestEmail({
+          firstName: u.firstName,
+          caseId,
+          managerName,
+          message: opts?.message,
+          dashboardUrl,
+        });
+        try {
+          await this.sendRaw({ to: u.email!, ...mail, replyTo: cm?.email || undefined });
+          result.sent.push(u.email!);
+        } catch {
+          result.failed.push(u.email!);
+        }
+      }),
+    );
+    return result;
   }
 
   /**

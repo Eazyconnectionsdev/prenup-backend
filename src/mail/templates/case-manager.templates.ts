@@ -211,3 +211,70 @@ export function buildCmApprovedConfirmationEmail(
   });
   return { subject, text, html };
 }
+
+/**
+ * CM-7: the couple paid although their ceremony is close (they acknowledged
+ * the 29-35 day warning, or it has got closer since). The case was marked
+ * High priority. Sent like CM-1/CM-2: the assigned case manager, or every
+ * active case manager when there is none.
+ */
+export function buildCmCeremonyApproachingEmail(
+  info: CaseManagerCaseInfo & { ceremonyDate: string; daysLeft: number | null },
+) {
+  const when =
+    info.daysLeft === null
+      ? info.ceremonyDate
+      : info.daysLeft < 0
+        ? `${info.ceremonyDate} (already passed)`
+        : `${info.ceremonyDate} (${info.daysLeft} day${info.daysLeft === 1 ? '' : 's'} away)`;
+  const subject = `High Priority: Ceremony Approaching – Case ${info.caseId}`;
+  const text =
+    `Case ${info.caseId} (${info.partner1} & ${info.partner2}) has been paid for, and the couple's ceremony is close: ${when}.\n\n` +
+    `At checkout they acknowledged that completion before the ceremony cannot be guaranteed. ` +
+    `The case has been marked High priority.\n\n` +
+    `Open the case: ${info.caseUrl}\n\nLet's Prenup`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'High Priority',
+    heading: `Ceremony Approaching – Case ${escapeHtml(info.caseId)}`,
+    icon: '⏰',
+    body:
+      `This case has been paid for and the couple's ceremony is close.<br/><br/>` +
+      `At checkout they acknowledged that completion before the ceremony cannot be guaranteed. ` +
+      `The case has been marked <strong>High priority</strong>.`,
+    detailsList: details(info, [
+      { label: 'Ceremony date', value: when },
+      { label: 'Priority', value: 'High' },
+    ]),
+    ctaLabel: 'Open Case',
+    ctaUrl: info.caseUrl,
+  });
+  return { subject, text, html };
+}
+
+/**
+ * CM-8: a paid case still has no case manager after `hours` hours. Sent once
+ * per case to every active case manager and admin.
+ */
+export function buildCaseStillUnassignedEmail(
+  info: CaseManagerCaseInfo & { hours: number; paidAt: string },
+) {
+  const subject = `No Case Manager Yet – Case ${info.caseId}`;
+  const text =
+    `Case ${info.caseId} (${info.partner1} & ${info.partner2}) was paid for on ${info.paidAt} ` +
+    `and still has no case manager after ${info.hours} hours.\n\n` +
+    `Please open the case and assign a case manager.\n\n` +
+    `Open the case: ${info.caseUrl}\n\nLet's Prenup`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'Action Needed',
+    heading: `Case ${escapeHtml(info.caseId)} Has No Case Manager`,
+    icon: '⚠️',
+    body:
+      `This case was paid for and still has no case manager after <strong>${info.hours} hours</strong>.<br/><br/>` +
+      `Please open the case and assign a case manager.`,
+    detailsList: details(info, [{ label: 'Paid', value: info.paidAt }]),
+    ctaLabel: 'Open Case',
+    ctaUrl: info.caseUrl,
+    footerNote: 'Every case manager and admin received this email. It is sent once per case.',
+  });
+  return { subject, text, html };
+}

@@ -28,7 +28,7 @@ import { ResolvePartnerConflictDto } from './dto/resolve-partner-conflict.dto';
 
 import { InvitePartnerDto } from '../cases/dto/Invite-partner.dto';
 import { CompleteOnboardingDto } from './dto/complete-onboarding.dto';
-import { assertCmMayAct } from './case-manager/cm-action.guard';
+import { assertCmMayAct, assertNotAnotherCasesManager } from './case-manager/cm-action.guard';
 import { PayCaseDto } from './dto/pay-case.dto';
 import { LawyerMessageDto } from './dto/lawyer-message.dto';
 import { MatrimonialAgreementDto } from './dto/matrimonial-agreement.dto';
@@ -76,6 +76,13 @@ export class CasesController {
     const c = await this.casesService.findById(caseId);
     if (!c) return;
     assertCmMayAct(c, user, 'review');
+  }
+
+  /** A case assigned to another case manager is theirs (or an admin's) to change. */
+  private async assertNotAnotherCasesManager(caseId: string, user: any) {
+    if (user?.role !== 'case_manager') return;
+    const c = await this.casesService.findById(caseId);
+    if (c) assertNotAnotherCasesManager(c, user);
   }
 
   private isPrivilegedRole(role?: string) {
@@ -366,6 +373,7 @@ export class CasesController {
     if (!this.isPrivilegedRole(user.role)) {
       throw new ForbiddenException('Forbidden');
     }
+    await this.assertNotAnotherCasesManager(id, user);
 
     return this.casesService.resolvePartnerConflict(
       id,
@@ -548,6 +556,7 @@ export class CasesController {
         'Only privileged users may unlock cases',
       );
     }
+    await this.assertNotAnotherCasesManager(id, user);
 
     return this.casesService.unlockCase(
       id,
@@ -617,6 +626,7 @@ export class CasesController {
         'Only a case manager or an admin can mark a case as paid',
       );
     }
+    await this.assertNotAnotherCasesManager(id, user);
 
     // Recorded as a manual transaction so Finance reports stay complete.
     return this.paymentsService.markPaidManually(id, user);
@@ -663,7 +673,8 @@ export class CasesController {
   ) {
     const user = this.ensureUser(req);
     await this.assertOwnerOrStaff(id, user);
-    return this.casesService.updateCase(id, body, user.id ?? user._id);
+    await this.assertNotAnotherCasesManager(id, user);
+    return this.casesService.updateCase(id, body, user.id ?? user._id, this.isPrivilegedRole(user.role));
   }
 
   @UseGuards(JwtAuthGuard)
@@ -675,7 +686,8 @@ export class CasesController {
   ) {
     const user = this.ensureUser(req);
     await this.assertOwnerOrStaff(id, user);
-    return this.casesService.updateCase(id, body, user.id ?? user._id);
+    await this.assertNotAnotherCasesManager(id, user);
+    return this.casesService.updateCase(id, body, user.id ?? user._id, this.isPrivilegedRole(user.role));
   }
 
   // Changing a case's title or priority is for its owner and for staff.
@@ -710,6 +722,9 @@ export class CasesController {
         'Only admins or case managers may assign cases',
       );
     }
+    // An unassigned case can be picked up by any case manager; once it is
+    // assigned, only that case manager or an admin can change who has it.
+    await this.assertNotAnotherCasesManager(id, user);
 
     return this.casesService.assignCaseManager(
       id,
@@ -869,6 +884,7 @@ export class CasesController {
         'Only case managers may edit questionnaires',
       );
     }
+    await this.assertNotAnotherCasesManager(id, user);
 
     await this.assertCaseManagerMayEdit(id, user);
 
@@ -902,6 +918,7 @@ export class CasesController {
         'Only case managers may revert questionnaires',
       );
     }
+    await this.assertNotAnotherCasesManager(id, user);
 
     await this.assertCaseManagerMayEdit(id, user);
 
