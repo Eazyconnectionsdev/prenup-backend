@@ -16,6 +16,11 @@ import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AUDIT_EVENT } from '../common/audit-log/events/audit.event';
 import {
+  NOTIFICATION_EVENT,
+  NotificationEvent,
+} from '../notifications/events/notification.event';
+import { NotificationType } from '../notifications/enum/notification-type.enum';
+import {
   AuditAction,
   AuditModule as AuditModuleName,
 } from '../common/audit-log/enum/audit-action.enum';
@@ -143,6 +148,42 @@ export class CasesService {
       notes: entry.notes,
       changedFields: entry.changedFields,
     });
+  }
+
+  /**
+   * Tells the other partner, in the header bell, what this partner just did
+   * in the handshake. Emitted as an event, like the audit trail, so it can
+   * never fail the action itself.
+   */
+  private async notifyOtherPartner(
+    c: CaseDocument,
+    actorId: string,
+    type: NotificationType,
+    note?: string | null,
+  ) {
+    try {
+      const isOwner = c.owner?.toString() === actorId.toString();
+      const recipient = isOwner ? c.invitedUser : c.owner;
+      if (!recipient) return;
+
+      const actor = await this.userModel
+        .findById(actorId)
+        .select('firstName lastName')
+        .lean()
+        .exec();
+
+      const event: NotificationEvent = {
+        type,
+        recipientId: recipient.toString(),
+        caseId: c._id.toString(),
+        actorId: actorId.toString(),
+        actorName: (actor as any)?.firstName || 'Your partner',
+        note: note ?? null,
+      };
+      this.eventEmitter.emit(NOTIFICATION_EVENT, event);
+    } catch (err) {
+      console.error(`Failed to notify partner (${type}) on case ${c._id}`, err);
+    }
   }
   /**
    * A partner's account history, written to the case trail when they first
@@ -1834,17 +1875,16 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
         );
       }
 
-      const canSubmit =
+      // Before the first review request both partners fill the joint forms
+      // in, whichever of them paid. After that the turn rules apply: whoever
+      // holds the pen (the partner who sent it back) edits.
+      const canSave =
         alreadySubmittedBy === null
-          ? isOwner
+          ? isOwner || isInvited
           : alreadySubmittedBy === actorId.toString();
 
-      if (!canSubmit) {
-        throw new ForbiddenException(
-          alreadySubmittedBy === null
-            ? 'Only the case owner can submit this section'
-            : 'It is not your turn to submit this section',
-        );
+      if (!canSave) {
+        throw new ForbiddenException('It is not your turn to edit this section');
       }
     }
 
@@ -1857,10 +1897,9 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       const sender = c.status?.jointInformation?.submittedBy?.toString();
       const editor = (c as any).approval?.disapprovedBy?.toString();
       const me = actorId.toString();
-      if (
-        (pending && sender === me) ||
-        (!pending && editor && editor !== me)
-      ) {
+      // While a review is pending neither partner writes: the sender waits,
+      // and the reviewer only reads until they press "Make Changes".
+      if (pending || (editor && editor !== me)) {
         throw new BadRequestException(
           'Your information is locked while your partner reviews or edits it',
         );
@@ -2143,6 +2182,16 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       notes: trimmedMessage ? `${actionLabel} — ${trimmedMessage}` : actionLabel,
     });
 
+    // First request, or a round of changes sent back after "Make Changes".
+    await this.notifyOtherPartner(
+      c,
+      actorId,
+      sentBackByMe
+        ? NotificationType.CHANGES_SUBMITTED
+        : NotificationType.REVIEW_REQUESTED,
+      trimmedMessage,
+    );
+
     return c;
   }
 
@@ -2295,6 +2344,8 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
     notes: approveLabel,
   });
 
+  await this.notifyOtherPartner(c, actorId, NotificationType.AGREEMENT_APPROVED);
+
   // The handshake closing is a stage of its own: the couple's sections lock
   // and the case passes to a case manager.
   if (movedToCaseManager) {
@@ -2420,6 +2471,8 @@ async rejectCaseByUser(
     userRole: isOwner ? 'PRIMARY' : 'SECONDARY',
     notes: reason ? `${action} — ${reason}` : action,
   });
+
+  await this.notifyOtherPartner(c, actorId, NotificationType.CHANGES_REQUESTED, reason);
 
   return c;
 }

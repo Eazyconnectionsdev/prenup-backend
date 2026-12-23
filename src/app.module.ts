@@ -11,6 +11,7 @@ import { CaseManagerModule } from './cases/case-manager/case-manager.module';
 import { AdminModule } from './admin/admin.module';
 import { AgreementModule } from './agreement/agreement.module';
 import { AuditLogModule } from './common/audit-log/audit-log.module';
+import { NotificationsModule } from './notifications/notifications.module';
 import { CompaniesModule } from './cases/companies/companies.module';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { SeedModule } from './seed/seed.module';
@@ -48,6 +49,7 @@ import { AppService } from './app.service';
     CompaniesModule,
     LawyerModule,
     AuditLogModule,
+    NotificationsModule,
     SeedModule,
     GdprModule,
     ReportsModule,
