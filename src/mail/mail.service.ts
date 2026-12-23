@@ -56,6 +56,7 @@ import {
   LawyerSelectedNotes,
 } from './templates/couple.templates';
 import { BRAND, BRAND_HTML, esc, formatEmailDate, nameCase } from './templates/template-utils';
+import { buildLawyerWelcomeEmail, buildPasswordChangedEmail, buildPasswordResetEmail } from './templates/account.templates';
 
 // ---------------------------------------------------------------------------
 // Shared HTML email layout – matches Let's Prenup brand design
@@ -405,35 +406,11 @@ export class MailService implements OnModuleInit {
   }
 
   async sendReset(email: string, resetUrl: string, opts?: { expiryHours?: number }) {
-    const hours = opts?.expiryHours;
-    const validity = hours
-      ? `This link is valid for ${hours} hour${hours === 1 ? '' : 's'} and can only be used once.`
-      : 'This link is valid for a limited time and can only be used once.';
-    const subject = `Reset Your ${BRAND} Password`;
-    const text = `We received a request to reset your password.\nClick the link to proceed: ${resetUrl}\n\n${validity}\n\nIf you did not request this, please ignore this email.`;
-    const html = buildEmailHtml({
-      eyebrow: 'Password Reset',
-      heading: 'Reset Your Password',
-      icon: '🔑',
-      body: `We received a request to reset the password for your ${BRAND_HTML} account.<br/><br/>Click the button below to choose a new password.<br/><br/>${validity}`,
-      ctaLabel: 'Reset Password',
-      ctaUrl: resetUrl,
-      footerNote: 'If you did not request a password reset, you can safely ignore this email and your password will stay the same.',
-    });
-    return this.sendRaw({ to: email, subject, text, html });
+    return this.sendRaw({ to: email, ...buildPasswordResetEmail({ resetUrl, expiryHours: opts?.expiryHours }) });
   }
 
   async sendPasswordChanged(email: string) {
-    const subject = `Your ${BRAND} Password Was Changed`;
-    const text = `Your ${BRAND} password was just changed.\n\nIf this wasn't you, please reset your password immediately and contact support.`;
-    const html = buildEmailHtml({
-      eyebrow: 'Security Alert',
-      heading: 'Your Password Was Changed',
-      icon: '🔒',
-      body: `The password for your ${BRAND_HTML} account (<strong>${esc(email)}</strong>) was just changed.<br/><br/>You can now sign in with your new password.`,
-      footerNote: `If you did not make this change, please reset your password immediately and contact support.`,
-    });
-    return this.sendRaw({ to: email, subject, text, html });
+    return this.sendRaw({ to: email, ...buildPasswordChangedEmail({ email }) });
   }
 
   /**
@@ -444,22 +421,15 @@ export class MailService implements OnModuleInit {
     to: string,
     opts: { name: string; companyName?: string; loginUrl: string; setPasswordUrl: string; expiryHours: number },
   ) {
-    const escape = (s: string) =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    const validity = `The password link is valid for ${opts.expiryHours} hour${opts.expiryHours === 1 ? '' : 's'} and can only be used once.`;
-    const firm = opts.companyName ? ` for ${opts.companyName}` : '';
-    const subject = `Welcome to ${BRAND}: Your Lawyer Account Is Ready`;
-    const text = `Hello ${opts.name},\n\nA ${BRAND} lawyer account has been created for you${firm}.\n\nSign in with this email address (${to}): ${opts.loginUrl}\n\nChoose your own password here: ${opts.setPasswordUrl}\n\n${validity}\n\nIf you were not expecting this, you can ignore this email.`;
-    const html = buildEmailHtml({
-      eyebrow: 'Welcome',
-      heading: 'Your Lawyer Account Is Ready',
-      icon: '⚖️',
-      body: `Hello ${escape(opts.name)},<br/><br/>A ${BRAND_HTML} lawyer account has been created for you${opts.companyName ? ` for <strong>${escape(opts.companyName)}</strong>` : ''}.<br/><br/>Sign in with this email address (<strong>${escape(to)}</strong>) at <a href="${escape(opts.loginUrl)}">${escape(opts.loginUrl)}</a>.<br/><br/>Use the button below to choose your own password. ${validity}`,
-      ctaLabel: 'Set Your Password',
-      ctaUrl: opts.setPasswordUrl,
-      footerNote: 'If you were not expecting this email, you can safely ignore it.',
-    });
-    return this.sendRaw({ to, subject, text, html });
+    return this.sendRaw({ to, ...buildLawyerWelcomeEmail({ to, ...opts }) });
+  }
+
+  /**
+   * An email from the admin email test page: the real design with sample
+   * data, its subject marked as a test.
+   */
+  async sendTestEmail(to: string, mail: { subject: string; text?: string; html?: string }) {
+    return this.sendRaw({ to, ...mail, subject: `[TEST] ${mail.subject}` });
   }
 
   /**

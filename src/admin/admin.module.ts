@@ -3,6 +3,7 @@ import { AdminDataService } from './admin-data.service';
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AdminController } from './admin.controller';
+import { EmailTestController } from './email-test.controller';
 import { AdminService } from './admin.service';
 import { Company, CompanySchema } from './schemas/company.schema';
 import { Lawyer, LawyerSchema } from './schemas/lawyer.schema';
@@ -28,7 +29,7 @@ import { MailModule } from '../mail/mail.module';
       { name: Settings.name, schema: SettingsSchema },
     ]),
   ],
-  controllers: [AdminController, AdminDataController],
+  controllers: [AdminController, AdminDataController, EmailTestController],
   providers: [AdminService, AdminDataService],
   exports: [AdminService],
 })
