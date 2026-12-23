@@ -38,6 +38,9 @@ export class InviteeDetails {
   firstName?: string | null;
 
   @Prop({ type: String, default: null })
+  middleName?: string | null;
+
+  @Prop({ type: String, default: null })
   lastName?: string | null;
 
   @Prop({ type: String, required: true, lowercase: true })

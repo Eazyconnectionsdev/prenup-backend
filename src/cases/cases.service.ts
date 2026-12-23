@@ -1631,6 +1631,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
 
     c.partnerInviteDetails = {
       firstName: dto.firstName,
+      middleName: dto.middleName?.trim() || undefined,
       lastName: dto.lastName,
       email: dto.email,
       mobileNumber: dto.mobileNumber,
@@ -1649,6 +1650,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       caseId: c._id.toString(),
       email: dto.email,
       firstName: dto.firstName || '',
+      middleName: dto.middleName || '',
       lastName: dto.lastName || '',
       mobileNumber: dto.mobileNumber || '',
       relationshipStatus: dto.relationshipStatus || '',
@@ -2568,6 +2570,13 @@ async rejectCaseByUser(
     if (entry.locked) {
       throw new ForbiddenException(
         'Your pre-lawyer questionnaire has been locked',
+      );
+    }
+    // Each partner submits once. The slot only reopens when the case manager
+    // resets it (moving the case back to Paid clears `submitted`).
+    if (entry.submitted) {
+      throw new ForbiddenException(
+        'You have already submitted your pre-lawyer questionnaire',
       );
     }
 
