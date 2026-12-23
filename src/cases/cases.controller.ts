@@ -138,9 +138,11 @@ export class CasesController {
       return this.casesService.findAll({ id: (user.id ?? user._id)?.toString(), role: user.role });
     }
 
-    return this.casesService.findByUser(
+    const mine = await this.casesService.findByUser(
       user.id,
     );
+    // Each partner receives only their own pre-lawyer questionnaire answers.
+    return Promise.all(mine.map((c) => this.casesService.forViewer(c, user)));
   }
 
   // ============================================================
@@ -171,7 +173,8 @@ export class CasesController {
     // Staff, the owner, the partner and the assigned lawyers only.
     await this.casesService.assertCanViewCase(c, user);
 
-    const doc: any = (c as any).toObject ? (c as any).toObject() : c;
+    // Only the pre-lawyer questionnaire answers this person may read.
+    const doc: any = await this.casesService.forViewer(c, user);
     try {
       doc.stages = await this.casesService.getCaseStages(id);
     } catch {
@@ -495,6 +498,23 @@ export class CasesController {
     const user = this.ensureUser(req);
 
     return this.casesService.submitPreQuestionnaire(
+      id,
+      (user.id ?? user._id)?.toString(),
+      body ?? {},
+    );
+  }
+
+  // PUT /cases/:id/pre-lawyer-questionnaire/draft
+  // Autosave of the partner's own unfinished answers; never submits.
+  @UseGuards(JwtAuthGuard)
+  @Put(':id/pre-lawyer-questionnaire/draft')
+  async savePreLawyerQuestionnaireDraft(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: { responses?: Record<string, any> },
+  ) {
+    const user = this.ensureUser(req);
+    return this.casesService.savePreQuestionnaireDraft(
       id,
       (user.id ?? user._id)?.toString(),
       body ?? {},

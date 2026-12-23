@@ -19,6 +19,7 @@ import {
 } from '../../common/audit-log/enum/audit-action.enum';
 
 import { Case, CaseWorkflowStatus, MutualApprovalStatus, PartnerReviewStatus } from '../schemas/case.schema';
+import { RETURNABLE_STAGES } from './cm-action.guard';
 import { Lawyer } from '../schemas/lawyer.schema';
 
 import { ReturnDraftDto } from './dto/return-draft.dto';
@@ -548,7 +549,7 @@ export class CaseManagerService {
     const claimed = await this.caseModel.findOneAndUpdate(
       {
         _id: caseDoc._id,
-        workflowStatus: CaseWorkflowStatus.COUPLE_SUBMITTED,
+        workflowStatus: { $in: RETURNABLE_STAGES },
       },
       {
         $set: {
@@ -567,7 +568,7 @@ export class CaseManagerService {
     );
     if (!claimed) {
       throw new ConflictException(
-        'This case is no longer with the case manager for review.',
+        'This case can no longer be returned to the couple.',
       );
     }
 
@@ -670,6 +671,17 @@ export class CaseManagerService {
     approval.caseManagerApprovedAt = now;
     approval.approvedBy = actorId;
 
+    // A case returned during the pre-lawyer steps keeps the partners'
+    // questionnaires and chosen solicitors. If both had already finished, the
+    // case goes straight back to that stage rather than waiting for a step
+    // nobody has left to take.
+    const plainPre: any = caseDoc.toObject();
+    const preDone = (slot: any) => Boolean(slot?.submitted && slot?.selectedLawyer);
+    const nextStatus =
+      preDone(plainPre.preQuestionnaireUser1) && preDone(plainPre.preQuestionnaireUser2)
+        ? CaseWorkflowStatus.PRE_LAWYER_COMPLETED
+        : CaseWorkflowStatus.CM_APPROVED;
+
     const claimed = await this.caseModel.findOneAndUpdate(
       {
         _id: caseDoc._id,
@@ -678,7 +690,7 @@ export class CaseManagerService {
       },
       {
         $set: {
-          workflowStatus: CaseWorkflowStatus.CM_APPROVED,
+          workflowStatus: nextStatus,
           cmApproved: true,
           cmApprovedAt: now,
           cmApprovedBy: actorId,
@@ -711,7 +723,7 @@ export class CaseManagerService {
       changedFields: {
         workflowStatus: {
           old: CaseWorkflowStatus.COUPLE_SUBMITTED,
-          new: CaseWorkflowStatus.CM_APPROVED,
+          new: nextStatus,
         },
         'approval.caseManagerApproved': { old: false, new: true },
       },
@@ -731,8 +743,7 @@ export class CaseManagerService {
 
     return {
       success: true,
-      status:
-        CaseWorkflowStatus.CM_APPROVED,
+      status: nextStatus,
     };
   }
 

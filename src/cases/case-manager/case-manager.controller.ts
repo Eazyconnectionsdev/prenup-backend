@@ -134,7 +134,7 @@ export class CaseManagerController {
 
   @Post(':caseId/return-draft')
   @UseGuards(CmActionGuard)
-  @CmAction('review')
+  @CmAction('return')
   async returnToDraft(
     @Req() req,
     @Param('caseId') caseId: string,

@@ -26,6 +26,10 @@ import { Case, CaseWorkflowStatus } from '../schemas/case.schema';
  *   casework   notes and documents on the case. Any time after hand-over.
  *   pre-lawyer the older "case manager assigns the lawyers" step. Only after
  *              approval, before the lawyers start.
+ *   return     send the case back to the couple (return to draft). While the
+ *              case is with the case manager, and also after approval while
+ *              the partners are still on their pre-lawyer steps -- the case
+ *              manager or an admin can disapprove it until the lawyers start.
  *   archive    only a completed case.
  *   lawyer-change  replace one partner's lawyer: after approval, while the
  *              lawyers are still working (not once the case is completed).
@@ -33,7 +37,7 @@ import { Case, CaseWorkflowStatus } from '../schemas/case.schema';
  * review, casework and pre-lawyer also need the case to be assigned to the
  * acting case manager; an admin may act on any case manager's case.
  */
-export type CmActionKind = 'review' | 'casework' | 'pre-lawyer' | 'archive' | 'lawyer-change';
+export type CmActionKind = 'review' | 'return' | 'casework' | 'pre-lawyer' | 'archive' | 'lawyer-change';
 
 export const CM_ACTION_KEY = 'cmAction';
 export const CmAction = (kind: CmActionKind) => SetMetadata(CM_ACTION_KEY, kind);
@@ -55,6 +59,15 @@ export const LAWYER_CHANGE_STAGES = [
   CaseWorkflowStatus.LAWYER_ILA_PENDING,
   CaseWorkflowStatus.LAWYER_SIGNOFF_COMPLETE,
   CaseWorkflowStatus.LAWYER_CLIENT_CONFIRMATION,
+] as string[];
+
+// A case can be sent back to the couple while the case manager is reviewing
+// it, and after approval until the lawyers start (LAWYERS_ASSIGNED onwards).
+export const RETURNABLE_STAGES = [
+  CaseWorkflowStatus.COUPLE_SUBMITTED,
+  CaseWorkflowStatus.CM_APPROVED,
+  CaseWorkflowStatus.PRE_LAWYER_PENDING,
+  CaseWorkflowStatus.PRE_LAWYER_COMPLETED,
 ] as string[];
 
 const NOT_HANDED_OVER = [
@@ -132,6 +145,13 @@ export function assertCmMayAct(
   if (kind === 'lawyer-change' && !LAWYER_CHANGE_STAGES.includes(status)) {
     throw new BadRequestException(
       "A partner's lawyer can be changed after the case manager has approved the case and before the case is completed.",
+    );
+  }
+  if (kind === 'return' && !RETURNABLE_STAGES.includes(status)) {
+    throw new BadRequestException(
+      'This case can no longer be returned to the couple (current stage: ' +
+        status.replace(/_/g, ' ').toLowerCase() +
+        '). It can be returned while the case manager is reviewing it or during the pre-lawyer steps.',
     );
   }
   if (kind === 'pre-lawyer' && !PRE_LAWYER.includes(status)) {

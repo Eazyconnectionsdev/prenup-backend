@@ -139,3 +139,47 @@ export async function canViewCase(
   if (idOf(c.owner) === uid || idOf(c.invitedUser) === uid) return true;
   return isAssignedLawyer(models, c, actor);
 }
+
+/**
+ * Whose pre-lawyer questionnaire answers this person may read. Staff read
+ * both; each partner reads only their own; a lawyer reads only the partner(s)
+ * they act for. The answers can include matters a partner wants to discuss
+ * privately with their own solicitor, so nobody else receives them.
+ */
+export async function visiblePreQuestionnaireSides(
+  models: { user: Model<any>; lawyer: Model<any> },
+  c: CaseLawyerRefs & { owner?: any; invitedUser?: any },
+  actor: { id?: any; _id?: any; role?: string },
+): Promise<Set<LawyerSide>> {
+  if (isStaffRole(actor.role)) return new Set<LawyerSide>(['P1', 'P2']);
+  const uid = idOf(actor.id ?? actor._id);
+  const sides = new Set<LawyerSide>();
+  if (uid && idOf(c.owner) === uid) sides.add('P1');
+  if (uid && idOf(c.invitedUser) === uid) sides.add('P2');
+  if (actor.role === 'lawyer') {
+    (await lawyerSidesFor(models, c, actor)).forEach((s) => sides.add(s));
+  }
+  return sides;
+}
+
+/**
+ * Removes the questionnaire answers this person may not read from a case
+ * about to be sent to them. Progress (started, submitted, the chosen lawyer)
+ * stays, so the other partner's dashboard still shows where they are.
+ * Works on a plain object (toObject() / lean()).
+ */
+export function redactPreQuestionnaires(doc: any, visible: Set<LawyerSide>): any {
+  if (!doc) return doc;
+  for (const [side, key] of [
+    ['P1', 'preQuestionnaireUser1'],
+    ['P2', 'preQuestionnaireUser2'],
+  ] as const) {
+    if (visible.has(side) || !doc[key]) continue;
+    const slot = doc[key];
+    const started =
+      !!slot.draftSavedAt || !!slot.submitted || Object.keys(slot.responses ?? {}).length > 0;
+    // `hidden` tells the page these answers were withheld, not left blank.
+    doc[key] = { ...slot, responses: {}, answers: [], started, hidden: true };
+  }
+  return doc;
+}

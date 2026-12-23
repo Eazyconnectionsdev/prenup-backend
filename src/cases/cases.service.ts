@@ -56,7 +56,13 @@ import { InvitePartnerDto } from '../cases/dto/Invite-partner.dto';
 import { PartnerInviteService } from './partner-invite.service';
 import { AgreementService } from '../agreement/agreement.service';
 import { generateCaseNumber } from '../utils/case-number.util';
-import { canViewCase, caseLawyerIds, isStaffRole } from './case-access.util';
+import {
+  canViewCase,
+  caseLawyerIds,
+  isStaffRole,
+  redactPreQuestionnaires,
+  visiblePreQuestionnaireSides,
+} from './case-access.util';
 import { LAWYER_CHOICE_FINAL, SAME_FIRM_FOR_COUPLE, assertDifferentFirm } from './lawyer-firm';
 import { assertCmMayAct, assertNotAnotherCasesManager } from './case-manager/cm-action.guard';
 import {
@@ -268,6 +274,22 @@ export class CasesService {
   ): Promise<void> {
     const allowed = await canViewCase({ user: this.userModel, lawyer: this.lawyerModel }, c, actor);
     if (!allowed) throw new ForbiddenException('Forbidden');
+  }
+
+  /**
+   * A case as this person may receive it: the pre-lawyer questionnaire
+   * answers they may not read are removed (see visiblePreQuestionnaireSides).
+   * Takes a document or a plain object; returns a plain object.
+   */
+  async forViewer(c: any, actor: { id?: any; _id?: any; role?: string }): Promise<any> {
+    if (!c) return c;
+    const doc = typeof c.toObject === 'function' ? c.toObject() : c;
+    const sides = await visiblePreQuestionnaireSides(
+      { user: this.userModel, lawyer: this.lawyerModel },
+      doc,
+      actor,
+    );
+    return redactPreQuestionnaires(doc, sides);
   }
 
   private readonly STEP_MAP = {
@@ -2588,6 +2610,42 @@ async rejectCaseByUser(
     throw new ForbiddenException('Actor not part of this case');
   }
 
+  /**
+   * Autosave: keeps a partner's unfinished answers so they can come back to
+   * them. Never submits, and refused once the questionnaire is submitted or
+   * locked. Only the partner's own slot is written.
+   */
+  async savePreQuestionnaireDraft(
+    caseId: string,
+    actorId: string,
+    data: { responses?: Record<string, any> },
+  ): Promise<{ draftSavedAt: Date }> {
+    if (!Types.ObjectId.isValid(caseId))
+      throw new BadRequestException('Invalid case id');
+    const responses = data?.responses;
+    if (!responses || typeof responses !== 'object' || Array.isArray(responses))
+      throw new BadRequestException('Responses must be an object');
+
+    const c = await this.caseModel.findById(caseId).exec();
+    if (!c) throw new NotFoundException('Case not found');
+    this.assertPreLawyerStageOpen(c);
+
+    const slot = this.preQuestionnaireSlotFor(c, actorId);
+    if (!c[slot]) c[slot] = this.makeEmptyPreQuestionnaire() as any;
+    const entry = c[slot];
+    if (entry.locked)
+      throw new ForbiddenException('Your pre-lawyer questionnaire has been locked');
+    if (entry.submitted)
+      throw new ForbiddenException('You have already submitted your pre-lawyer questionnaire');
+
+    const now = new Date();
+    entry.responses = responses;
+    entry.draftSavedAt = now;
+    c.markModified(slot);
+    await c.save();
+    return { draftSavedAt: now };
+  }
+
   // submitPreQuestionnaire
   async submitPreQuestionnaire(
     caseId: string,
@@ -2639,6 +2697,7 @@ async rejectCaseByUser(
     entry.submitted = true;
     entry.submittedBy = actorObjId;
     entry.submittedAt = now;
+    if (!entry.draftSavedAt) entry.draftSavedAt = now;
     c.markModified(slot);
 
     await c.save();

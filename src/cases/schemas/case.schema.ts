@@ -266,6 +266,16 @@ export class PreQuestionnaire {
     default: null,
   })
   lockedAt?: Date | null;
+
+  /**
+   * When the partner last saved answers without submitting (autosave). Set
+   * means the questionnaire is in progress; it stays once submitted.
+   */
+  @Prop({
+    type: Date,
+    default: null,
+  })
+  draftSavedAt?: Date | null;
 }
 
 export const PreQuestionnaireSchema =

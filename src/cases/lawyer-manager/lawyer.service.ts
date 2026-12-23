@@ -9,7 +9,12 @@ import {
 import { InjectModel } from '@nestjs/mongoose';
 import { AuditLogService } from '../../common/audit-log/audit-log.service';
 import { AuditAction, AuditModule } from '../../common/audit-log/enum/audit-action.enum';
-import { LawyerSide, assignedLawyerFilter } from '../case-access.util';
+import {
+  LawyerSide,
+  assignedLawyerFilter,
+  redactPreQuestionnaires,
+  visiblePreQuestionnaireSides,
+} from '../case-access.util';
 import { sideFor, toAssignmentRow } from './lawyer-assignment';
 import mongoose from 'mongoose';
 import { S3Service } from '../../common/s3.service';
@@ -1502,6 +1507,7 @@ export class LawyerService {
 
   async caseOverview(
     caseId: string,
+    actor?: { id?: any; _id?: any; role?: string },
   ) {
     if (!mongoose.isValidObjectId(caseId)) {
       throw new BadRequestException(
@@ -1527,7 +1533,14 @@ export class LawyerService {
       );
     }
 
-    return caseDoc;
+    // A lawyer reads only the questionnaire of the partner they act for.
+    const doc: any = caseDoc.toObject();
+    const sides = await visiblePreQuestionnaireSides(
+      { user: this.userModel, lawyer: this.lawyerModel },
+      doc,
+      actor ?? {},
+    );
+    return redactPreQuestionnaires(doc, sides);
   }
 
   // =====================================================

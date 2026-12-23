@@ -453,10 +453,12 @@ export class LawyerController {
 
   @Get(':caseId')
   async caseOverview(
+    @Req() req,
     @Param('caseId') caseId: string,
   ) {
     return this.lawyerService.caseOverview(
       caseId,
+      this.ensureUser(req),
     );
   }
 
@@ -903,4 +905,4 @@ export class LawyerController {
       caseId,
     );
   }
-}
+}
