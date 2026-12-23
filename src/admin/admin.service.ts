@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 
 import {
   BadRequestException,
@@ -880,10 +881,17 @@ export class AdminService implements OnModuleInit {
 
     const link: Record<string, any> = {};
     if (!user) {
-      // A profile that has no login yet gets one now, so the password is required here.
-      user = await this.insertLawyerUser(payload, current._id);
-      link.user = user._id;
-      link.userId = user._id;
+      // A profile with no login gets one only when the admin asks for it: by
+      // typing a password or sending the welcome email (which lets the lawyer
+      // choose their own). Otherwise the edit saves without a login.
+      if (payload.password || payload.sendWelcomeEmail) {
+        user = await this.insertLawyerUser(
+          { ...payload, password: payload.password || randomBytes(24).toString('base64url') },
+          current._id,
+        );
+        link.user = user._id;
+        link.userId = user._id;
+      }
     } else {
       if (email !== user.email && (await this.userModel.exists({ email, _id: { $ne: user._id } }))) {
         throw this.duplicateEmailError(email);
@@ -922,7 +930,7 @@ export class AdminService implements OnModuleInit {
       )
       .exec();
 
-    const welcomeEmail = payload.sendWelcomeEmail
+    const welcomeEmail = payload.sendWelcomeEmail && user
       ? await this.sendLawyerWelcomeEmail(current._id, user, set.name, companyName)
       : { requested: false, sent: false };
     return { lawyer: await this.getLawyerById(id), welcomeEmail };
