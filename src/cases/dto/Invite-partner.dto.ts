@@ -10,6 +10,10 @@ export class InvitePartnerDto {
   @IsString()
   firstName!: string;
 
+  @IsOptional()
+  @IsString()
+  middleName?: string;
+
   @IsString()
   lastName!: string;
 

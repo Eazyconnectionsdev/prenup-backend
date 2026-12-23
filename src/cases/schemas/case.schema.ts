@@ -12,6 +12,9 @@ export class PartnerInviteDetails {
   firstName?: string;
 
   @Prop({ default: null })
+  middleName?: string;
+
+  @Prop({ default: null })
   lastName?: string;
 
   @Prop({ default: null })

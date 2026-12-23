@@ -1619,6 +1619,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
 
     c.partnerInviteDetails = {
       firstName: dto.firstName,
+      middleName: dto.middleName?.trim() || undefined,
       lastName: dto.lastName,
       email: dto.email,
       mobileNumber: dto.mobileNumber,
@@ -1637,6 +1638,7 @@ Nothing has been merged, deleted or linked. Open case ${target.caseNumber ?? tar
       caseId: c._id.toString(),
       email: dto.email,
       firstName: dto.firstName || '',
+      middleName: dto.middleName || '',
       lastName: dto.lastName || '',
       mobileNumber: dto.mobileNumber || '',
       relationshipStatus: dto.relationshipStatus || '',

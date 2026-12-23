@@ -22,6 +22,7 @@ const norm = (v?: string | null) => (v ?? '').trim().toLowerCase();
 
 export interface InviteInput {
   firstName?: string;
+  middleName?: string;
   lastName?: string;
   email: string;
   mobileNumber?: string;
@@ -69,6 +70,7 @@ export class PartnerInviteService {
     const email = norm(input.email);
     const invitee = {
       firstName: input.firstName ?? null,
+      middleName: input.middleName?.trim() || null,
       lastName: input.lastName ?? null,
       email,
       mobileNumber: input.mobileNumber ?? null,
@@ -142,6 +144,7 @@ export class PartnerInviteService {
 
     return {
       firstName: invite.invitee.firstName,
+      middleName: invite.invitee.middleName ?? null,
       lastName: invite.invitee.lastName,
       email: invite.invitee.email,
       mobileNumber: invite.invitee.mobileNumber,

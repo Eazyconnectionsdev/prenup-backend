@@ -312,6 +312,7 @@ export class AuthController {
       dto.password,
       {
         firstName: dto.firstName,
+        middleName: dto.middleName,
         lastName: dto.lastName,
         email: dto.email,
         phone: dto.phone,

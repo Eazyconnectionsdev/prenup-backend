@@ -29,6 +29,12 @@ export class AcceptInviteDto {
   @MaxLength(50)
   firstName?: string;
 
+  // May be empty: a partner can clear a middle name the inviter typed.
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  middleName?: string;
+
   @IsOptional()
   @IsString()
   @IsNotEmpty()

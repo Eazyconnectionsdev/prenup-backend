@@ -415,6 +415,7 @@ export class AuthService {
     password: string,
     profile: {
       firstName?: string;
+      middleName?: string;
       lastName?: string;
       email?: string;
       phone?: string;
@@ -429,7 +430,6 @@ export class AuthService {
 
     }
 
-<<<<<<< HEAD
     // One partner per case. Checked before the token, because accepting clears
     // the token: a repeat submit or a reused link would otherwise be told
     // "Invalid token" for an invitation that in fact worked.
@@ -439,13 +439,8 @@ export class AuthService {
       );
     }
 
-    if (
-      !caseDoc.inviteToken ||
-      caseDoc.inviteToken !== token
-    ) {
-=======
+    // The case stores only a hash of the emailed token.
     if (!AuthService.inviteTokenMatches(caseDoc.inviteToken, token)) {
->>>>>>> main
       throw new BadRequestException(
         'Invalid token',
       );
@@ -495,8 +490,14 @@ export class AuthService {
 
     const firstName = profile.firstName?.trim() || partner.firstName;
     const lastName = profile.lastName?.trim() || partner.lastName;
+    // An explicit (even empty) middle name from the form wins over the invite.
+    const middleName =
+      profile.middleName !== undefined
+        ? profile.middleName.trim() || null
+        : partner.middleName?.trim() || null;
     const fullName = [
       firstName,
+      middleName,
       lastName,
     ]
       .filter(Boolean)
@@ -518,7 +519,7 @@ export class AuthService {
           email,
           passwordHash,
           firstName,
-
+          middleName,
           lastName,
           phone: profile.phone?.trim() || partner.mobileNumber || null,
           role: 'end_user',
