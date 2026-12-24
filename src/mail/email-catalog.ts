@@ -41,6 +41,10 @@ import {
   buildLawyerMessageEmail,
   buildBothLawyersSelectedEmail,
   buildLawyerAssignedByCaseManagerEmail,
+  buildSolicitorSelectionReopenedEmail,
+  buildPreLawyerQuestionnaireReopenedEmail,
+  buildSolicitorChangedEmail,
+  buildLawyerNoLongerInstructedEmail,
   buildInactivityReminderEmail,
   buildInactiveCasesReportEmail,
 } from './templates/couple.templates';
@@ -409,6 +413,61 @@ export const EMAIL_CATALOG: CatalogEmail[] = [
     when: 'A case manager assigned or changed a partner\'s lawyer.',
     build: ({ base }) =>
       buildLawyerAssignedByCaseManagerEmail({ firstName: P1, caseId: CASE_ID, lawyerName: LAWYER, priceText: '£300 per hour + VAT', dashboardUrl: `${base}/dashboard` }),
+  },
+  {
+    key: 'solicitor-selection-reopened',
+    group: 'Lawyers',
+    name: 'Choose your solicitor again',
+    when: 'A case manager or admin reset this partner\'s solicitor selection.',
+    build: ({ base }) =>
+      buildSolicitorSelectionReopenedEmail({
+        firstName: P1,
+        caseId: CASE_ID,
+        previousLawyerName: LAWYER,
+        reason: 'Sophie asked for a solicitor who can meet in person.',
+        selectionUrl: `${base}/dashboard/lawyer-selection`,
+      }),
+  },
+  {
+    key: 'pre-lawyer-questionnaire-reopened',
+    group: 'Lawyers',
+    name: 'Pre-lawyer questionnaire reopened',
+    when: 'A case manager or admin reopened this partner\'s questionnaire.',
+    build: ({ base }) =>
+      buildPreLawyerQuestionnaireReopenedEmail({
+        firstName: P1,
+        caseId: CASE_ID,
+        reason: 'Please add the details of your pension, which were missing.',
+        questionnaireUrl: `${base}/dashboard/lawyer-questionaries`,
+      }),
+  },
+  {
+    key: 'solicitor-changed',
+    group: 'Lawyers',
+    name: 'Your solicitor has been changed',
+    when: 'A case manager or admin changed this partner\'s lawyer.',
+    build: ({ base }) =>
+      buildSolicitorChangedEmail({
+        firstName: P1,
+        caseId: CASE_ID,
+        previousLawyerName: 'Rahul Singh',
+        newLawyerName: LAWYER,
+        firmName: FIRM,
+        reason: 'Your previous solicitor is no longer available.',
+        dashboardUrl: `${base}/dashboard`,
+      }),
+  },
+  {
+    key: 'lawyer-no-longer-instructed',
+    group: 'Lawyers',
+    name: 'No longer instructed (to the lawyer)',
+    when: 'Sent to the previous solicitor (and their client contact) after a reset or change.',
+    build: () =>
+      buildLawyerNoLongerInstructedEmail({
+        lawyerName: LAWYER,
+        caseId: CASE_ID,
+        clientName: `${P1_FULL} (Partner 1)`,
+      }),
   },
   {
     key: 'lawyer-welcome',

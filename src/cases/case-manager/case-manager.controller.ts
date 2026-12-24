@@ -29,6 +29,7 @@ import { MAX_CASE_FILE_BYTES, sendCaseFile } from '../case-files/case-files.serv
 
 import { AssignLawyersDto } from './dto/assign-lawyers.dto';
 import { ReassignLawyerDto } from './dto/reassign-lawyer.dto';
+import { IlaResetDto } from './dto/ila-reset.dto';
 import { ReturnDraftDto } from './dto/return-draft.dto';
 import { ApproveCaseDto } from './dto/approve-case.dto';
 import { CreateNoteDto } from './dto/create-note.dto';
@@ -258,7 +259,33 @@ export class CaseManagerController {
     @Body() dto: ReassignLawyerDto,
   ) {
     const user = this.ensureUser(req);
-    return this.caseManagerService.reassignLawyer(caseId, dto, user.id);
+    return this.caseManagerService.reassignLawyer(caseId, dto, user.id, user.role);
+  }
+
+  // Reset one partner's solicitor selection: they choose again themselves.
+  @Post(':caseId/reset-lawyer-selection')
+  @UseGuards(CmActionGuard)
+  @CmAction('ila-reset')
+  async resetLawyerSelection(
+    @Req() req,
+    @Param('caseId') caseId: string,
+    @Body() dto: IlaResetDto,
+  ) {
+    const user = this.ensureUser(req);
+    return this.caseManagerService.resetLawyerSelection(caseId, dto, { id: String(user.id ?? user._id), role: user.role });
+  }
+
+  // Reopen one partner's submitted pre-lawyer questionnaire.
+  @Post(':caseId/reopen-pre-lawyer-questionnaire')
+  @UseGuards(CmActionGuard)
+  @CmAction('ila-reset')
+  async reopenPreQuestionnaire(
+    @Req() req,
+    @Param('caseId') caseId: string,
+    @Body() dto: IlaResetDto,
+  ) {
+    const user = this.ensureUser(req);
+    return this.caseManagerService.reopenPreQuestionnaire(caseId, dto, { id: String(user.id ?? user._id), role: user.role });
   }
 
   @Post(':caseId/assign-lawyers')

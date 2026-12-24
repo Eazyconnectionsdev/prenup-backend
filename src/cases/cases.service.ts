@@ -289,7 +289,7 @@ export class CasesService {
       doc,
       actor,
     );
-    return redactPreQuestionnaires(doc, sides);
+    return redactPreQuestionnaires(doc, sides, actor.role);
   }
 
   private readonly STEP_MAP = {
@@ -2955,15 +2955,14 @@ async rejectCaseByUser(
   }
 
   /**
-   * Emails a message to the lawyer acting for one partner. A partner can only
-   * write to their own lawyer; a case manager (on a case assigned to them) or
-   * an admin chooses whose. The lawyer's reply goes to the sender.
+   * The case, side and lawyer a message would go to, with the same checks as
+   * sending it: a partner writes to their own lawyer, staff choose whose.
    */
-  async messageLawyer(
+  private async lawyerMessageTarget(
     caseId: string,
     actor: { id: string; role?: string },
-    data: { message: string; side?: 'P1' | 'P2' },
-  ): Promise<{ message: string }> {
+    requestedSide?: 'P1' | 'P2',
+  ) {
     if (!Types.ObjectId.isValid(caseId))
       throw new BadRequestException('Invalid case id');
 
@@ -2974,10 +2973,11 @@ async rejectCaseByUser(
     let side: 'P1' | 'P2';
     if (staff) {
       assertCmMayAct(c, actor, 'casework');
-      if (!data.side)
+      if (!requestedSide)
         throw new BadRequestException("Choose which partner's lawyer to write to");
-      side = data.side;
+      side = requestedSide;
     } else {
+      // Throws unless they are a partner on this case.
       side =
         this.preQuestionnaireSlotFor(c, actor.id) === 'preQuestionnaireUser1'
           ? 'P1'
@@ -3002,6 +3002,36 @@ async rejectCaseByUser(
     }
     const lawyer = await this.lawyerModel.findById(lawyerId).lean().exec();
     if (!lawyer) throw new NotFoundException('Lawyer not found');
+    return { c, side, staff, lawyerId, lawyer };
+  }
+
+  /**
+   * Who a message to this lawyer will be emailed to: the lawyer and the
+   * firm's client contact, so the sender sees the addresses before sending.
+   */
+  async lawyerMessageRecipients(
+    caseId: string,
+    actor: { id: string; role?: string },
+    requestedSide?: 'P1' | 'P2',
+  ) {
+    const { lawyer } = await this.lawyerMessageTarget(caseId, actor, requestedSide);
+    return { recipients: this.mailService.lawyerRecipients(lawyer) };
+  }
+
+  /**
+   * Emails a message to the lawyer acting for one partner. A partner can only
+   * write to their own lawyer; a case manager (on a case assigned to them) or
+   * an admin chooses whose. The lawyer's reply goes to the sender.
+   */
+  async messageLawyer(
+    caseId: string,
+    actor: { id: string; role?: string },
+    data: { message: string; side?: 'P1' | 'P2' },
+  ): Promise<{ message: string }> {
+    if (!Types.ObjectId.isValid(caseId))
+      throw new BadRequestException('Invalid case id');
+
+    const { c, side, staff, lawyerId, lawyer } = await this.lawyerMessageTarget(caseId, actor, data.side);
 
     // Unlike the automatic emails, a failure is reported: the sender must not
     // think the lawyer has read something that never reached them.

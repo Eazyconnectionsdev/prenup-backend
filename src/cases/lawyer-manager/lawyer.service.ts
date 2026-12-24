@@ -1540,7 +1540,7 @@ export class LawyerService {
       doc,
       actor ?? {},
     );
-    return redactPreQuestionnaires(doc, sides);
+    return redactPreQuestionnaires(doc, sides, actor?.role);
   }
 
   // =====================================================

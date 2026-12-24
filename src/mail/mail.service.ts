@@ -50,6 +50,10 @@ import {
   buildLawyerMessageEmail,
   buildBothLawyersSelectedEmail,
   buildLawyerAssignedByCaseManagerEmail,
+  buildSolicitorSelectionReopenedEmail,
+  buildPreLawyerQuestionnaireReopenedEmail,
+  buildSolicitorChangedEmail,
+  buildLawyerNoLongerInstructedEmail,
   buildInactivityReminderEmail,
   buildInactiveCasesReportEmail,
   InactiveCaseRow,
@@ -132,10 +136,11 @@ export class MailService implements OnModuleInit {
     this.logger.log(`MailService initialized (SES region=${region}, from=${this.fromAddress})`);
   }
 
-  private async sendRaw(opts: { to: string; subject: string; text?: string; html?: string; replyTo?: string }) {
+  private async sendRaw(opts: { to: string; cc?: string[]; subject: string; text?: string; html?: string; replyTo?: string }) {
     const { to, subject, text, html, replyTo } = opts;
+    const cc = (opts.cc ?? []).filter((e) => e && e.toLowerCase() !== to?.toLowerCase());
     if (!this.transporter) {
-      this.logger.warn(`(dev) would send email to=${to} subject=${subject}`);
+      this.logger.warn(`(dev) would send email to=${to}${cc.length ? ` cc=${cc.join(',')}` : ''} subject=${subject}`);
       return { dev: true };
     }
     if (!this.fromAddress) throw new Error('Mail from address not configured');
@@ -160,6 +165,7 @@ export class MailService implements OnModuleInit {
     const mailOptions: any = {
       from: this.fromAddress,
       to,
+      ...(cc.length ? { cc } : {}),
       subject,
       text,
       html,
@@ -168,7 +174,7 @@ export class MailService implements OnModuleInit {
     };
     try {
       const info = await (this.transporter as any).sendMail(mailOptions);
-      this.logger.log(`Email sent to=${to} subject=${subject} id=${(info as any)?.messageId ?? 'n/a'}`);
+      this.logger.log(`Email sent to=${to}${cc.length ? ` cc=${cc.join(',')}` : ''} subject=${subject} id=${(info as any)?.messageId ?? 'n/a'}`);
       return info;
     } catch (err) {
       this.logger.error(`Failed to send email to ${to} subject=${subject}`, err as any);
@@ -506,12 +512,12 @@ export class MailService implements OnModuleInit {
     const other = p.side === 'P1' ? p2 : p1;
     const lawyerName = p.lawyer?.name || [p.lawyer?.firstName].filter(Boolean).join(' ') || 'your lawyer';
     const firmName = p.lawyer?.company && typeof p.lawyer.company === 'object' ? p.lawyer.company.name : null;
-    const lawyerEmail = this.lawyerEmailOf(p.lawyer);
+    const lawyerAddress = this.lawyerAddressOf(p.lawyer);
 
     const sends: Promise<unknown>[] = [];
     // Whether the lawyer's email (and so the partner's introduction) went out.
     let lawyerSend: Promise<boolean> = Promise.resolve(false);
-    if (lawyerEmail) {
+    if (lawyerAddress) {
       const wedding = caseDoc?.partnerInviteDetails?.targetWeddingDate;
       const notes: LawyerSelectedNotes = {
         clientName: chooser?.name || (p.side === 'P1' ? 'Partner 1' : 'Partner 2'),
@@ -532,7 +538,7 @@ export class MailService implements OnModuleInit {
       });
       // With an introduction, the lawyer's reply goes straight to the client.
       const replyTo = p.message && chooser?.email ? chooser.email : undefined;
-      lawyerSend = this.sendRaw({ to: lawyerEmail, ...mail, replyTo })
+      lawyerSend = this.sendRaw({ ...lawyerAddress, ...mail, replyTo })
         .then(() => true)
         .catch((err) => {
           this.logger.error(`Case ${caseId}: the lawyer selected email failed: ${err?.message ?? err}`);
@@ -581,11 +587,37 @@ export class MailService implements OnModuleInit {
     return lawyerSend;
   }
 
-  /** Where emails to a lawyer go: their work address first. */
+  /** The lawyer's own address: their work address first. */
   private lawyerEmailOf(lawyer: { workEmail?: string; directEmail?: string; publicEmail?: string } | null | undefined) {
     return [lawyer?.workEmail, lawyer?.directEmail, lawyer?.publicEmail]
       .map((e) => (typeof e === 'string' ? e.trim() : ''))
       .find((e) => e.includes('@'));
+  }
+
+  /**
+   * Everyone an email to a lawyer goes to: the lawyer, and the firm's client
+   * contact (a PA or assistant, from the lawyer's profile) when that contact
+   * has an address of their own. Shown to the sender before they send.
+   */
+  lawyerRecipients(lawyer: any): Array<{ name: string | null; role: 'lawyer' | 'contact'; jobTitle: string | null; email: string }> {
+    const out: Array<{ name: string | null; role: 'lawyer' | 'contact'; jobTitle: string | null; email: string }> = [];
+    const own = this.lawyerEmailOf(lawyer);
+    if (own) {
+      const name = lawyer?.name || [lawyer?.firstName, lawyer?.lastName].filter(Boolean).join(' ') || null;
+      out.push({ name, role: 'lawyer', jobTitle: lawyer?.jobTitle || null, email: own });
+    }
+    const contact = typeof lawyer?.clientContactEmail === 'string' ? lawyer.clientContactEmail.trim() : '';
+    if (contact.includes('@') && !out.some((r) => r.email.toLowerCase() === contact.toLowerCase())) {
+      const name = [lawyer?.clientContactFirstName, lawyer?.clientContactLastName].filter(Boolean).join(' ') || null;
+      out.push({ name, role: 'contact', jobTitle: lawyer?.clientContactJobTitle || null, email: contact });
+    }
+    return out;
+  }
+
+  /** `to` and `cc` for an email to a lawyer and their client contact. */
+  private lawyerAddressOf(lawyer: any): { to: string; cc: string[] } | null {
+    const [first, ...rest] = this.lawyerRecipients(lawyer);
+    return first ? { to: first.email, cc: rest.map((r) => r.email) } : null;
   }
 
   /**
@@ -603,8 +635,8 @@ export class MailService implements OnModuleInit {
       message: string;
     },
   ): Promise<boolean> {
-    const lawyerEmail = this.lawyerEmailOf(p.lawyer);
-    if (!lawyerEmail) return false;
+    const address = this.lawyerAddressOf(p.lawyer);
+    if (!address) return false;
 
     const [{ p1, p2 }, sender] = await Promise.all([this.coupleOf(caseDoc), this.resolveUser(p.senderId)]);
     const client = p.side === 'P1' ? p1 : p2;
@@ -619,8 +651,110 @@ export class MailService implements OnModuleInit {
       clientName: `${nameCase(client?.name) || side} (${side})`,
       message: p.message,
     });
-    await this.sendRaw({ to: lawyerEmail, ...mail, replyTo: sender?.email ?? undefined });
+    await this.sendRaw({ ...address, ...mail, replyTo: sender?.email ?? undefined });
     return true;
+  }
+
+  private lawyerNameOf(l: any): string {
+    return l ? l.name || [l.firstName, l.lastName].filter(Boolean).join(' ').trim() || '' : '';
+  }
+
+  /** The previous solicitor (and their client contact) is told they no longer act. */
+  private async tellLawyerNoLongerInstructed(caseDoc: any, lawyer: any, clientName: string): Promise<boolean> {
+    const address = this.lawyerAddressOf(lawyer);
+    if (!address) return false;
+    const mail = buildLawyerNoLongerInstructedEmail({
+      lawyerName: this.lawyerNameOf(lawyer),
+      caseId: getDisplayCaseId(caseDoc),
+      clientName,
+    });
+    return this.sendRaw({ ...address, ...mail })
+      .then(() => true)
+      .catch((err) => {
+        this.logger.error(`Case ${getDisplayCaseId(caseDoc)}: the "no longer instructed" email failed: ${err?.message ?? err}`);
+        return false;
+      });
+  }
+
+  /**
+   * A case manager or admin reset one partner's solicitor choice: the partner
+   * is asked to choose again, and the previous solicitor is told.
+   */
+  async sendSolicitorSelectionReopened(
+    caseDoc: any,
+    p: { side: 'P1' | 'P2'; previousLawyer: any; reason: string },
+  ): Promise<{ partner: boolean; lawyer: boolean }> {
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const client = p.side === 'P1' ? p1 : p2;
+    const side = p.side === 'P1' ? 'Partner 1' : 'Partner 2';
+    const partnerSend = client?.email
+      ? this.sendRaw({
+          to: client.email,
+          ...buildSolicitorSelectionReopenedEmail({
+            firstName: client.firstName,
+            caseId: getDisplayCaseId(caseDoc),
+            previousLawyerName: this.lawyerNameOf(p.previousLawyer),
+            reason: p.reason,
+            selectionUrl: this.appUrl(CLIENT_PATHS.lawyerSelection),
+          }),
+        }).then(() => true, () => false)
+      : Promise.resolve(false);
+    const lawyerSend = p.previousLawyer
+      ? this.tellLawyerNoLongerInstructed(caseDoc, p.previousLawyer, `${nameCase(client?.name) || side} (${side})`)
+      : Promise.resolve(false);
+    const [partner, lawyer] = await Promise.all([partnerSend, lawyerSend]);
+    return { partner, lawyer };
+  }
+
+  /** A case manager or admin reopened one partner's pre-lawyer questionnaire. */
+  async sendPreLawyerQuestionnaireReopened(
+    caseDoc: any,
+    p: { side: 'P1' | 'P2'; reason: string },
+  ): Promise<boolean> {
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const client = p.side === 'P1' ? p1 : p2;
+    if (!client?.email) return false;
+    const mail = buildPreLawyerQuestionnaireReopenedEmail({
+      firstName: client.firstName,
+      caseId: getDisplayCaseId(caseDoc),
+      reason: p.reason,
+      questionnaireUrl: this.appUrl(CLIENT_PATHS.preLawyerQuestionnaire),
+    });
+    return this.sendRaw({ to: client.email, ...mail }).then(() => true, () => false);
+  }
+
+  /**
+   * A case manager or admin changed one partner's lawyer: the partner is told
+   * who acts for them now, and the previous solicitor is told they no longer do.
+   */
+  async sendSolicitorChanged(
+    caseDoc: any,
+    p: { side: 'P1' | 'P2'; previousLawyer: any; newLawyer: any; reason: string },
+  ): Promise<{ partner: boolean; lawyer: boolean }> {
+    const { p1, p2 } = await this.coupleOf(caseDoc);
+    const client = p.side === 'P1' ? p1 : p2;
+    const side = p.side === 'P1' ? 'Partner 1' : 'Partner 2';
+    const company = p.newLawyer?.company;
+    const firmName = company && typeof company === 'object' ? company.name : null;
+    const partnerSend = client?.email
+      ? this.sendRaw({
+          to: client.email,
+          ...buildSolicitorChangedEmail({
+            firstName: client.firstName,
+            caseId: getDisplayCaseId(caseDoc),
+            previousLawyerName: this.lawyerNameOf(p.previousLawyer),
+            newLawyerName: this.lawyerNameOf(p.newLawyer),
+            firmName,
+            reason: p.reason,
+            dashboardUrl: this.appUrl(CLIENT_PATHS.dashboard),
+          }),
+        }).then(() => true, () => false)
+      : Promise.resolve(false);
+    const lawyerSend = p.previousLawyer
+      ? this.tellLawyerNoLongerInstructed(caseDoc, p.previousLawyer, `${nameCase(client?.name) || side} (${side})`)
+      : Promise.resolve(false);
+    const [partner, lawyer] = await Promise.all([partnerSend, lawyerSend]);
+    return { partner, lawyer };
   }
 
   /** Inactivity reminder to one partner. */

@@ -1,4 +1,4 @@
-import { IsIn, IsMongoId, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsMongoId, IsNotEmpty, IsString, MaxLength } from 'class-validator';
 
 /** Replace one partner's lawyer; the other partner's side is not touched. */
 export class ReassignLawyerDto {
@@ -8,8 +8,9 @@ export class ReassignLawyerDto {
   @IsMongoId()
   lawyerId!: string;
 
-  @IsOptional()
+  /** Required: the partner is emailed it, and it is kept in the history. */
   @IsString()
+  @IsNotEmpty({ message: 'Please give a reason for changing the lawyer.' })
   @MaxLength(1000)
-  reason?: string;
+  reason!: string;
 }

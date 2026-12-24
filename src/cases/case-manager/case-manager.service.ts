@@ -20,6 +20,8 @@ import {
 
 import { Case, CaseWorkflowStatus, MutualApprovalStatus, PartnerReviewStatus } from '../schemas/case.schema';
 import { RETURNABLE_STAGES } from './cm-action.guard';
+import { IlaResetDto } from './dto/ila-reset.dto';
+import type { PreQuestionnaireReset } from '../schemas/case.schema';
 import { Lawyer } from '../schemas/lawyer.schema';
 
 import { ReturnDraftDto } from './dto/return-draft.dto';
@@ -1003,7 +1005,9 @@ export class CaseManagerService {
    * had moved past the legal review goes back to Legal Review. The other
    * partner's lawyer and progress are left as they are.
    */
-  async reassignLawyer(caseId: string, dto: ReassignLawyerDto, userId: string) {
+  async reassignLawyer(caseId: string, dto: ReassignLawyerDto, userId: string, actorRole?: string) {
+    const reason = dto.reason?.trim();
+    if (!reason) throw new BadRequestException('Please give a reason for changing the lawyer.');
     const caseDoc = await this.caseModel.findById(caseId);
     if (!caseDoc) throw new NotFoundException('Case not found');
 
@@ -1020,7 +1024,7 @@ export class CaseManagerService {
         "This lawyer acts for the other partner. Each partner needs their own, independent lawyer.",
       );
     }
-    const lawyer: any = await this.lawyerModel.findById(dto.lawyerId).lean();
+    const lawyer: any = await this.lawyerModel.findById(dto.lawyerId).populate('company', 'name').lean();
     if (!lawyer) throw new BadRequestException('Lawyer not found');
     if (lawyer.status === 'unavailable' || lawyer.status === 'archived') {
       throw new BadRequestException('This lawyer is not taking cases at the moment.');
@@ -1054,9 +1058,23 @@ export class CaseManagerService {
     const oldStatus = caseDoc.workflowStatus as string;
     if (PAST_REVIEW.includes(oldStatus)) set.workflowStatus = CaseWorkflowStatus.LAWYER_REVIEW;
 
+    const nameOfLawyer = (l: any) =>
+      l ? [l.firstName, l.lastName].filter(Boolean).join(' ').trim() || l.name || l.email || String(l._id) : null;
+    const history: PreQuestionnaireReset = {
+      kind: 'lawyer-change',
+      at: new Date(),
+      by: new Types.ObjectId(userId),
+      byRole: actorRole,
+      reason,
+      previousLawyer: before ? new Types.ObjectId(before) : null,
+      previousLawyerName: nameOfLawyer(previous),
+      previousSelectedAt: (caseDoc as any)[`preQuestionnaireUser${n}`]?.selectedAt ?? null,
+      newLawyer: lawyerObjId,
+      newLawyerName: nameOfLawyer(lawyer),
+    };
     const updated = await this.caseModel.findOneAndUpdate(
       { _id: caseDoc._id, workflowStatus: oldStatus },
-      { $set: set },
+      { $set: set, $push: { [`preQuestionnaireUser${n}.resetHistory`]: history } },
       { new: true },
     );
     if (!updated) {
@@ -1071,8 +1089,7 @@ export class CaseManagerService {
 
     const nameOf = (l: any) =>
       l ? [l.firstName, l.lastName].filter(Boolean).join(' ').trim() || l.name || l.email || String(l._id) : 'none';
-    const note = `Partner ${n}'s lawyer changed from ${nameOf(previous)} to ${nameOf(lawyer)}` +
-      (dto.reason?.trim() ? ` — ${dto.reason.trim()}` : '');
+    const note = `Partner ${n}'s lawyer changed from ${nameOf(previous)} to ${nameOf(lawyer)} — ${reason}`;
 
     this.recordAudit({
       caseId,
@@ -1091,7 +1108,199 @@ export class CaseManagerService {
     });
     await this.createTimelineEntry(caseId, userId, 'LAWYER_REASSIGNED', note);
 
-    return updated;
+    // The partner hears who acts for them now; the previous solicitor, that
+    // they no longer do. A failed email never undoes the change.
+    const notified = await this.mailService
+      .sendSolicitorChanged(updated, { side: dto.side, previousLawyer: previous, newLawyer: lawyer, reason })
+      .catch(() => ({ partner: false, lawyer: false }));
+
+    return Object.assign(updated.toObject(), { notified });
+  }
+
+  /**
+   * Why this partner's solicitor can no longer be reset, or null: once they
+   * have approved, signed off or taken the agreement to work on, a reset would
+   * undo their work. (Fees are paid to the firm directly, so payment is not
+   * known here.) Later stages are refused by the 'ila-reset' guard.
+   */
+  private async solicitorStartedWork(caseDoc: any, n: 1 | 2, lawyer: any): Promise<string | null> {
+    const p = `p${n}`;
+    if (caseDoc?.[`${p}LawyerApproved`] || caseDoc?.[`${p}ILACompleted`] || caseDoc?.[`${p}LawyerSigned`]) {
+      return 'has already approved or signed off their part of the case';
+    }
+    if (lawyer) {
+      const ids = [lawyer._id, lawyer.user, lawyer.userId].filter(Boolean).map(String);
+      if (await this.agreementService.isLockHeldBy(String(caseDoc._id), ids)) {
+        return 'has the agreement checked out and is working on it';
+      }
+    }
+    return null;
+  }
+
+  private ilaNameOf(l: any): string | null {
+    return l ? [l.firstName, l.lastName].filter(Boolean).join(' ').trim() || l.name || l.email || String(l._id) : null;
+  }
+
+  /**
+   * Reset one partner's solicitor selection, so that partner chooses again
+   * themselves. Only that side changes: the questionnaire and the other
+   * partner's choice stay. The previous choice is kept in the history; the
+   * partner and the previous solicitor are emailed.
+   */
+  async resetLawyerSelection(caseId: string, dto: IlaResetDto, actor: { id: string; role?: string }) {
+    const reason = dto.reason?.trim();
+    if (!reason) throw new BadRequestException('Please give a reason for the reset.');
+    const caseDoc: any = await this.caseModel.findById(caseId);
+    if (!caseDoc) throw new NotFoundException('Case not found');
+
+    const n = dto.side === 'P1' ? 1 : 2;
+    const slot = `preQuestionnaireUser${n}`;
+    const ids = caseLawyerIds(caseDoc);
+    const lawyerId = dto.side === 'P1' ? ids.p1 : ids.p2;
+    if (!lawyerId) {
+      throw new BadRequestException("This partner hasn't chosen a solicitor yet, so there is nothing to reset.");
+    }
+    const previous: any = await this.lawyerModel.findById(lawyerId).lean();
+    const previousName = this.ilaNameOf(previous) ?? 'The solicitor';
+    const started = await this.solicitorStartedWork(caseDoc, n, previous);
+    if (started) {
+      throw new BadRequestException(
+        `${previousName} ${started}, so this selection can't be reset. Use Change a Partner's Lawyer if the solicitor must be replaced.`,
+      );
+    }
+
+    const oldStatus = caseDoc.workflowStatus as string;
+    const p = `p${n}`;
+    const set: Record<string, any> = {
+      [`${slot}.selectedLawyer`]: null,
+      [`${slot}.selectedAt`]: null,
+      [`assignedLawyerP${n}`]: null,
+      [`${p}LawyerApproved`]: false,
+      [`${p}LawyerApprovedAt`]: null,
+    };
+    // With one side open again, the pre-lawyer stage is no longer complete.
+    const backToApproved = [
+      CaseWorkflowStatus.PRE_LAWYER_COMPLETED,
+      CaseWorkflowStatus.LAWYERS_ASSIGNED,
+    ] as string[];
+    if (backToApproved.includes(oldStatus)) {
+      set.workflowStatus = CaseWorkflowStatus.CM_APPROVED;
+      set.lawyersAssignedAt = null;
+    }
+    const history: PreQuestionnaireReset = {
+      kind: 'lawyer-reset',
+      at: new Date(),
+      by: new Types.ObjectId(actor.id),
+      byRole: actor.role,
+      reason,
+      previousLawyer: new Types.ObjectId(lawyerId),
+      previousLawyerName: this.ilaNameOf(previous),
+      previousSelectedAt: caseDoc[slot]?.selectedAt ?? null,
+    };
+    const updated = await this.caseModel.findOneAndUpdate(
+      { _id: caseDoc._id, workflowStatus: oldStatus, [`${slot}.selectedLawyer`]: caseDoc[slot]?.selectedLawyer ?? null },
+      { $set: set, $push: { [`${slot}.resetHistory`]: history } },
+      { new: true },
+    );
+    if (!updated) {
+      throw new BadRequestException('The case changed while you were doing this. Please reload and try again.');
+    }
+
+    const note = `Partner ${n}'s solicitor selection was reset (was ${previousName}) — ${reason}`;
+    this.recordAudit({
+      caseId,
+      userId: actor.id,
+      action: AuditAction.LAWYER_SELECTION_RESET,
+      stage: 'Lawyer selection reset',
+      notes: note,
+      changedFields: {
+        [`Partner ${n} lawyer`]: { old: previousName, new: 'Not chosen (partner to choose again)' },
+        ...(set.workflowStatus ? { workflowStatus: { old: oldStatus, new: set.workflowStatus } } : {}),
+      },
+    });
+    await this.createTimelineEntry(caseId, actor.id, 'LAWYER_SELECTION_RESET', note);
+
+    const notified = await this.mailService
+      .sendSolicitorSelectionReopened(updated, { side: dto.side, previousLawyer: previous, reason })
+      .catch(() => ({ partner: false, lawyer: false }));
+    return { success: true, status: updated.workflowStatus, notified };
+  }
+
+  /**
+   * Reopen one partner's submitted pre-lawyer questionnaire so they can change
+   * it and submit again. Their answers and chosen solicitor are kept.
+   */
+  async reopenPreQuestionnaire(caseId: string, dto: IlaResetDto, actor: { id: string; role?: string }) {
+    const reason = dto.reason?.trim();
+    if (!reason) throw new BadRequestException('Please give a reason for reopening the questionnaire.');
+    const caseDoc: any = await this.caseModel.findById(caseId);
+    if (!caseDoc) throw new NotFoundException('Case not found');
+
+    const n = dto.side === 'P1' ? 1 : 2;
+    const slot = `preQuestionnaireUser${n}`;
+    if (!caseDoc[slot]?.submitted) {
+      throw new BadRequestException("This partner hasn't submitted their questionnaire, so it is already open.");
+    }
+    const ids = caseLawyerIds(caseDoc);
+    const lawyerId = dto.side === 'P1' ? ids.p1 : ids.p2;
+    const lawyer: any = lawyerId ? await this.lawyerModel.findById(lawyerId).lean() : null;
+    const started = await this.solicitorStartedWork(caseDoc, n, lawyer);
+    if (started) {
+      throw new BadRequestException(
+        `${this.ilaNameOf(lawyer) ?? 'Their solicitor'} ${started}, so the questionnaire can't be reopened now.`,
+      );
+    }
+
+    const oldStatus = caseDoc.workflowStatus as string;
+    const set: Record<string, any> = {
+      [`${slot}.submitted`]: false,
+      [`${slot}.submittedAt`]: null,
+      [`${slot}.submittedBy`]: null,
+      [`${slot}.locked`]: false,
+    };
+    const backToApproved = [
+      CaseWorkflowStatus.PRE_LAWYER_COMPLETED,
+      CaseWorkflowStatus.LAWYERS_ASSIGNED,
+    ] as string[];
+    if (backToApproved.includes(oldStatus)) {
+      set.workflowStatus = CaseWorkflowStatus.CM_APPROVED;
+      set.lawyersAssignedAt = null;
+    }
+    const history: PreQuestionnaireReset = {
+      kind: 'questionnaire-reopened',
+      at: new Date(),
+      by: new Types.ObjectId(actor.id),
+      byRole: actor.role,
+      reason,
+      previousSubmittedAt: caseDoc[slot]?.submittedAt ?? null,
+    };
+    const updated = await this.caseModel.findOneAndUpdate(
+      { _id: caseDoc._id, workflowStatus: oldStatus, [`${slot}.submitted`]: true },
+      { $set: set, $push: { [`${slot}.resetHistory`]: history } },
+      { new: true },
+    );
+    if (!updated) {
+      throw new BadRequestException('The case changed while you were doing this. Please reload and try again.');
+    }
+
+    const note = `Partner ${n}'s pre-lawyer questionnaire was reopened — ${reason}`;
+    this.recordAudit({
+      caseId,
+      userId: actor.id,
+      action: AuditAction.QUESTIONNAIRE_REOPENED,
+      stage: 'Pre-lawyer questionnaire reopened',
+      notes: note,
+      changedFields: {
+        [`Partner ${n} questionnaire`]: { old: 'Submitted', new: 'Reopened' },
+        ...(set.workflowStatus ? { workflowStatus: { old: oldStatus, new: set.workflowStatus } } : {}),
+      },
+    });
+    await this.createTimelineEntry(caseId, actor.id, 'PRE_LAWYER_QUESTIONNAIRE_REOPENED', note);
+
+    const notified = await this.mailService
+      .sendPreLawyerQuestionnaireReopened(updated, { side: dto.side, reason })
+      .catch(() => false);
+    return { success: true, status: updated.workflowStatus, notified: { partner: notified } };
   }
 
   async assignLawyers(

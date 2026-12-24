@@ -168,14 +168,27 @@ export async function visiblePreQuestionnaireSides(
  * stays, so the other partner's dashboard still shows where they are.
  * Works on a plain object (toObject() / lean()).
  */
-export function redactPreQuestionnaires(doc: any, visible: Set<LawyerSide>): any {
+export function redactPreQuestionnaires(
+  doc: any,
+  visible: Set<LawyerSide>,
+  actorRole?: string,
+): any {
   if (!doc) return doc;
   for (const [side, key] of [
     ['P1', 'preQuestionnaireUser1'],
     ['P2', 'preQuestionnaireUser2'],
   ] as const) {
-    if (visible.has(side) || !doc[key]) continue;
-    const slot = doc[key];
+    if (!doc[key]) continue;
+    if (visible.has(side)) {
+      // A reset's reason and the previous solicitor are for the partner and
+      // staff, not for the lawyer who now acts for them.
+      if (actorRole === 'lawyer') {
+        const { resetHistory: _omit, ...rest } = doc[key];
+        doc[key] = rest;
+      }
+      continue;
+    }
+    const { resetHistory: _hidden, ...slot } = doc[key];
     const started =
       !!slot.draftSavedAt || !!slot.submitted || Object.keys(slot.responses ?? {}).length > 0;
     // `hidden` tells the page these answers were withheld, not left blank.

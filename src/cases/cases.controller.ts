@@ -553,6 +553,23 @@ export class CasesController {
   // A partner writes to their own lawyer; staff say whose with `side`.
   // ============================================================
 
+  // GET /cases/:id/lawyer-message/recipients?side=P1
+  // Where a message would be emailed: the lawyer and the firm's client contact.
+  @UseGuards(JwtAuthGuard)
+  @Get(':id/lawyer-message/recipients')
+  async lawyerMessageRecipients(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Query('side') side?: string,
+  ) {
+    const user = this.ensureUser(req);
+    return this.casesService.lawyerMessageRecipients(
+      id,
+      { id: (user.id ?? user._id)?.toString(), role: user.role },
+      side === 'P1' || side === 'P2' ? side : undefined,
+    );
+  }
+
   @UseGuards(JwtAuthGuard)
   @Post(':id/lawyer-message')
   async messageLawyer(

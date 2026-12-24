@@ -586,6 +586,145 @@ export function buildLawyerMessageEmail(p: {
 }
 
 // ---------------------------------------------------------------------------
+// A case manager or admin reset a partner's solicitor choice (to that partner)
+// ---------------------------------------------------------------------------
+export function buildSolicitorSelectionReopenedEmail(p: {
+  firstName?: string | null;
+  caseId: string;
+  previousLawyerName?: string | null;
+  reason: string;
+  selectionUrl: string;
+}) {
+  const previous = nameCase(p.previousLawyerName) || '';
+  const subject = `Please Choose Your Solicitor Again – Case ${p.caseId}`;
+  const lead =
+    `Your Case Manager has reopened your solicitor selection for Case ${p.caseId}` +
+    (previous ? `, so ${previous} is no longer acting for you.` : '.');
+  const ask =
+    "Please sign in and choose your independent solicitor again. Your pre-lawyer questionnaire and your partner's choice are unchanged. Your solicitor must be at a different firm from your partner's solicitor.";
+  const text =
+    `${hello(p.firstName)}\n\n${lead}` +
+    notesText('Reason from your Case Manager', p.reason) +
+    `\n\n${ask}\n\nChoose your solicitor: ${p.selectionUrl}\n\n${SIGN_OFF_TEXT}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'Solicitor Selection Reopened',
+    heading: 'Please Choose Your Solicitor Again',
+    icon: '⚖️',
+    body: `${helloHtml(p.firstName)}<br/><br/>${esc(lead)}`,
+    highlightBox: notesBox('Reason from your Case Manager', p.reason, 'warning'),
+    highlightBoxes: [{ title: 'What you need to do', content: esc(ask), type: 'info' }],
+    ctaLabel: 'Choose Your Solicitor',
+    ctaUrl: p.selectionUrl,
+    footerNote: 'If you have any questions about this change, reply to your Case Manager or contact our support team.',
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
+// A case manager or admin reopened a partner's pre-lawyer questionnaire
+// ---------------------------------------------------------------------------
+export function buildPreLawyerQuestionnaireReopenedEmail(p: {
+  firstName?: string | null;
+  caseId: string;
+  reason: string;
+  questionnaireUrl: string;
+}) {
+  const subject = `Your Pre-Lawyer Questionnaire Has Been Reopened – Case ${p.caseId}`;
+  const lead = `Your Case Manager has reopened your pre-lawyer questionnaire for Case ${p.caseId}.`;
+  const ask =
+    'Your earlier answers are kept. Please sign in, review or update them, and submit the questionnaire again so your solicitor has the right information.';
+  const text =
+    `${hello(p.firstName)}\n\n${lead}` +
+    notesText('Reason from your Case Manager', p.reason) +
+    `\n\n${ask}\n\nOpen your questionnaire: ${p.questionnaireUrl}\n\n${SIGN_OFF_TEXT}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'Questionnaire Reopened',
+    heading: 'Your Pre-Lawyer Questionnaire Has Been Reopened',
+    icon: '📝',
+    body: `${helloHtml(p.firstName)}<br/><br/>${esc(lead)}`,
+    highlightBox: notesBox('Reason from your Case Manager', p.reason, 'warning'),
+    highlightBoxes: [{ title: 'What you need to do', content: esc(ask), type: 'info' }],
+    ctaLabel: 'Open Your Questionnaire',
+    ctaUrl: p.questionnaireUrl,
+    footerNote: 'Please action this as soon as possible to avoid delays.',
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
+// A case manager or admin changed a partner's lawyer (to that partner)
+// ---------------------------------------------------------------------------
+export function buildSolicitorChangedEmail(p: {
+  firstName?: string | null;
+  caseId: string;
+  previousLawyerName?: string | null;
+  newLawyerName: string;
+  firmName?: string | null;
+  reason: string;
+  dashboardUrl: string;
+}) {
+  const previous = nameCase(p.previousLawyerName) || '';
+  const next = nameCase(p.newLawyerName) || 'a new solicitor';
+  const subject = `Your Solicitor Has Been Changed – Case ${p.caseId}`;
+  const lead =
+    `Your Case Manager has changed your independent solicitor for Case ${p.caseId}. ` +
+    `${next}${p.firmName ? ` (${p.firmName})` : ''} now acts for you` +
+    (previous ? ` in place of ${previous}.` : '.');
+  const ask = 'Your new solicitor will be in touch. Your pre-lawyer questionnaire is unchanged.';
+  const text =
+    `${hello(p.firstName)}\n\n${lead}` +
+    notesText('Reason from your Case Manager', p.reason) +
+    `\n\n${ask}\n\nGo to your dashboard: ${p.dashboardUrl}\n\n${SIGN_OFF_TEXT}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'Solicitor Changed',
+    heading: 'Your Solicitor Has Been Changed',
+    icon: '⚖️',
+    body: `${helloHtml(p.firstName)}<br/><br/>${esc(lead)}`,
+    highlightBox: notesBox('Reason from your Case Manager', p.reason, 'info'),
+    detailsList: [
+      { label: 'New Solicitor', value: esc(next) },
+      ...(p.firmName ? [{ label: 'Firm', value: esc(p.firmName) }] : []),
+      ...(previous ? [{ label: 'Previous Solicitor', value: esc(previous) }] : []),
+    ],
+    ctaLabel: 'Go To Your Dashboard',
+    ctaUrl: p.dashboardUrl,
+    footerNote: ask,
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
+// The previously chosen solicitor is told they no longer act for the client.
+// The reason stays with the client and staff: it may be about the solicitor.
+// ---------------------------------------------------------------------------
+export function buildLawyerNoLongerInstructedEmail(p: {
+  lawyerName?: string | null;
+  caseId: string;
+  clientName: string;
+}) {
+  const subject = `You Are No Longer Instructed – Case ${p.caseId}`;
+  const lead =
+    `${p.clientName} is no longer instructing you as their independent lawyer for Case ${p.caseId}. ` +
+    `Their case manager has updated the case, and you no longer have access to it in your lawyer portal.`;
+  const ask =
+    'Please do not act further on this matter. If you already hold information about the client, please handle it in line with your firm\'s data policy.';
+  const text = `${hello(p.lawyerName)}\n\n${lead}\n\n${ask}\n\nThank you for your help.\n\nTeam ${BRAND}`;
+  const html = buildLetsPrenupEmailHtml({
+    eyebrow: 'Case Update',
+    heading: 'You Are No Longer Instructed on This Case',
+    icon: 'ℹ️',
+    body: `${helloHtml(p.lawyerName)}<br/><br/>${esc(lead)}`,
+    detailsList: [
+      { label: 'Case Number', value: esc(p.caseId) },
+      { label: 'Client', value: esc(p.clientName) },
+    ],
+    highlightBoxes: [{ title: 'What this means', content: esc(ask), type: 'info' }],
+    footerNote: 'This email contains client details. Please do not forward it.',
+  });
+  return { subject, text, html };
+}
+
+// ---------------------------------------------------------------------------
 // EM-010 Independent Legal Representatives Assigned: both partners have
 // finished the pre-lawyer stage (replaces the old "First Phase Completed").
 // ---------------------------------------------------------------------------

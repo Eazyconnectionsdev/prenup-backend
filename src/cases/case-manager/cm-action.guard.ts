@@ -33,18 +33,21 @@ import { Case, CaseWorkflowStatus } from '../schemas/case.schema';
  *   archive    only a completed case.
  *   lawyer-change  replace one partner's lawyer: after approval, while the
  *              lawyers are still working (not once the case is completed).
+ *   ila-reset  reset one partner's solicitor selection or reopen their
+ *              pre-lawyer questionnaire: after approval, before the
+ *              solicitors start their review.
  *
  * review, casework and pre-lawyer also need the case to be assigned to the
  * acting case manager; an admin may act on any case manager's case.
  */
-export type CmActionKind = 'review' | 'return' | 'casework' | 'pre-lawyer' | 'archive' | 'lawyer-change';
+export type CmActionKind = 'review' | 'return' | 'casework' | 'pre-lawyer' | 'archive' | 'lawyer-change' | 'ila-reset';
 
 export const CM_ACTION_KEY = 'cmAction';
 export const CmAction = (kind: CmActionKind) => SetMetadata(CM_ACTION_KEY, kind);
 
 const ADMIN_ROLES = ['admin', 'superadmin'];
 
-const PRE_LAWYER = [
+export const PRE_LAWYER = [
   CaseWorkflowStatus.CM_APPROVED,
   CaseWorkflowStatus.PRE_LAWYER_PENDING,
   CaseWorkflowStatus.PRE_LAWYER_COMPLETED,
@@ -152,6 +155,11 @@ export function assertCmMayAct(
       'This case can no longer be returned to the couple (current stage: ' +
         status.replace(/_/g, ' ').toLowerCase() +
         '). It can be returned while the case manager is reviewing it or during the pre-lawyer steps.',
+    );
+  }
+  if (kind === 'ila-reset' && !PRE_LAWYER.includes(status)) {
+    throw new BadRequestException(
+      "A partner's solicitor selection or questionnaire can only be reset after the case manager has approved the case and before the solicitors start their review. To replace a solicitor who has started, use Change a Partner's Lawyer.",
     );
   }
   if (kind === 'pre-lawyer' && !PRE_LAWYER.includes(status)) {

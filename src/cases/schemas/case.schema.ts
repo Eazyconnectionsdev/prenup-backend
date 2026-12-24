@@ -283,7 +283,32 @@ export class PreQuestionnaire {
     default: null,
   })
   draftSavedAt?: Date | null;
+
+  /**
+   * Each time a case manager or admin reset this partner's solicitor choice,
+   * reopened their questionnaire or changed their lawyer: who, when, why, and
+   * what was there before. Kept, never cleared, so nothing is lost by a reset.
+   */
+  @Prop({
+    type: [SchemaTypes.Mixed],
+    default: [],
+  })
+  resetHistory?: PreQuestionnaireReset[];
 }
+
+export type PreQuestionnaireReset = {
+  kind: 'lawyer-reset' | 'questionnaire-reopened' | 'lawyer-change';
+  at: Date;
+  by: Types.ObjectId;
+  byRole?: string;
+  reason: string;
+  previousLawyer?: Types.ObjectId | null;
+  previousLawyerName?: string | null;
+  previousSelectedAt?: Date | null;
+  newLawyer?: Types.ObjectId | null;
+  newLawyerName?: string | null;
+  previousSubmittedAt?: Date | null;
+};
 
 export const PreQuestionnaireSchema =
   SchemaFactory.createForClass(
