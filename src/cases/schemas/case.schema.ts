@@ -1,7 +1,7 @@
 // src/cases/schemas/case.schema.ts
 
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
+import { Document, SchemaTypes, Types } from 'mongoose';
 import { caseTrackingPlugin } from '../../tracking/case-tracking.plugin';
 
 export type CaseDocument = Case & Document;
@@ -201,11 +201,18 @@ export const SectionStatusSchema =
 
 @Schema({ _id: false })
 export class PreQuestionnaire {
+  /**
+   * The questionnaire's original flat list of answers, before `responses`.
+   * Nothing writes it any more, and some older cases hold values that are not
+   * text. It accepts anything so that one of those can never stop the whole
+   * case from saving (it did: every autosave and submit on such a case failed
+   * with "Cast to [string] failed").
+   */
   @Prop({
-    type: [String],
+    type: [SchemaTypes.Mixed],
     default: [],
   })
-  answers!: string[];
+  answers!: unknown[];
 
   /**
    * The pre-lawyer questionnaire form, keyed by field name. `answers` above
