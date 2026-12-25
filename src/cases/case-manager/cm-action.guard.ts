@@ -27,9 +27,10 @@ import { Case, CaseWorkflowStatus } from '../schemas/case.schema';
  *   pre-lawyer the older "case manager assigns the lawyers" step. Only after
  *              approval, before the lawyers start.
  *   return     send the case back to the couple (return to draft). While the
- *              case is with the case manager, and also after approval while
- *              the partners are still on their pre-lawyer steps -- the case
- *              manager or an admin can disapprove it until the lawyers start.
+ *              case is with the case manager (case manager or admin), and
+ *              after approval while the partners are still on their
+ *              pre-lawyer steps -- but once approved, only an admin.
+ *              Not once the lawyers start.
  *   archive    only a completed case.
  *   lawyer-change  replace one partner's lawyer: after approval, while the
  *              lawyers are still working (not once the case is completed).
@@ -80,6 +81,9 @@ const NOT_HANDED_OVER = [
 ] as string[];
 
 const idOf = (v: any): string => (v ? String(v._id ?? v) : '');
+
+export const APPROVED_RETURN_ADMIN_ONLY =
+  'This case has been approved, so only an admin can return it to draft.';
 
 export const OTHER_CASE_MANAGER_MESSAGE =
   'This case is assigned to another case manager. Only they or an admin can change it.';
@@ -156,6 +160,14 @@ export function assertCmMayAct(
         status.replace(/_/g, ' ').toLowerCase() +
         '). It can be returned while the case manager is reviewing it or during the pre-lawyer steps.',
     );
+  }
+  // Once the case manager has approved the case, only an admin may undo it.
+  if (
+    kind === 'return' &&
+    status !== CaseWorkflowStatus.COUPLE_SUBMITTED &&
+    !ADMIN_ROLES.includes(actor.role ?? '')
+  ) {
+    throw new ForbiddenException(APPROVED_RETURN_ADMIN_ONLY);
   }
   if (kind === 'ila-reset' && !PRE_LAWYER.includes(status)) {
     throw new BadRequestException(
